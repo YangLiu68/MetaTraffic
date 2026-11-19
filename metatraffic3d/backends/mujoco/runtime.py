@@ -23,6 +23,7 @@ from ...world import World
 from .scene import (
     G_PROPS,
     GEYSER_POOL,
+    HFIELD_PAD,
     LIT_LAMPS,
     PARKED_POOL,
     PED_POOL,
@@ -133,7 +134,7 @@ class MujocoCity:
                     ("red_on", "red_off", "yellow_on", "yellow_off", "green_on", "green_off", "bar_red", "bar_blue", "bar_dark")}  # fmt: skip
         self.ground = m.geom("ground_collision").id
         if m.nhfield:  # fill the terrain height field (rows run along +y, as in Terrain.grid)
-            _, _, hgt = world.terrain.grid(8.0)
+            _, _, hgt = world.terrain.grid(8.0, HFIELD_PAD)
             top = m.hfield_size[0, 2]
             m.hfield_data[:] = (np.clip(hgt, 0, None) / top).ravel()
         self.sun = m.light("sun").id

@@ -30,6 +30,7 @@ from ...world import World, prop_meshes
 from .vehicle import ego_actuators, ego_xml
 
 G_CITY, G_PROPS, G_VEHICLES, G_HIDDEN = 0, 1, 2, 3
+HFIELD_PAD = 40.0  # m of physics ground beyond the map: roads run along its edge
 PROP_POOLS = {"traffic_cone": 260, "barrier": 60, "road_work_sign": 12, "excavator": 8}
 PARKED_POOL = {"sedan": 60, "suv": 36, "hatchback": 26, "van": 12, "pickup": 10}
 PED_POOL = 120  # pedestrians drawn (the nearest ones)
@@ -100,7 +101,7 @@ def build_mjcf(world: World, out_dir: str, assets: AssetLibrary | None = None,
     # ---- ground for physics
     terrain = world.terrain
     if terrain.cfg.amplitude > 0:
-        xs, ys, hgt = terrain.grid(8.0)
+        xs, ys, hgt = terrain.grid(8.0, HFIELD_PAD)
         top = float(hgt.max()) + 1e-3
         asset_xml.append(f'<hfield name="terrain" nrow="{len(ys)}" ncol="{len(xs)}" '
                          f'size="{(xs[-1] - xs[0]) / 2:.2f} {(ys[-1] - ys[0]) / 2:.2f} {top:.3f} 2"/>')  # fmt: skip

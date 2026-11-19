@@ -104,11 +104,11 @@ class Terrain:
         c, s = math.cos(heading), math.sin(heading)
         return float((self.height(x + d * c, y + d * s) - self.height(x - d * c, y - d * s)) / (2 * d))
 
-    def grid(self, spacing: float = 8.0):
-        """(xs, ys, H[ny, nx]) covering the bounds."""
+    def grid(self, spacing: float = 8.0, pad: float = 0.0):
+        """(xs, ys, H[ny, nx]) covering the bounds, plus ``pad`` metres on every side."""
         xmin, ymin, xmax, ymax = self.bounds
-        xs = np.arange(xmin, xmax + spacing, spacing)
-        ys = np.arange(ymin, ymax + spacing, spacing)
+        xs = np.arange(xmin - pad, xmax + pad + spacing, spacing)
+        ys = np.arange(ymin - pad, ymax + pad + spacing, spacing)
         gx, gy = np.meshgrid(xs, ys)
         return xs, ys, np.asarray(self.height(gx, gy))
 

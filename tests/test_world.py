@@ -46,3 +46,22 @@ def test_districts_buildings_and_junction_control(small_world):
     assert sum(v for k, v in w.controls.items() if k != "none") > 0
     groups = {m.group for m in w.scene.meshes}
     assert {"road", "sidewalk", "marking", "building", "ground"} <= groups
+
+
+def test_physics_ground_reaches_past_the_map_edge(tmp_path):
+    # roads run along the map edge; a car that strays a few metres past it must not fall through
+    import pytest
+
+    mujoco = pytest.importorskip("mujoco")
+    from metatraffic3d.backends.mujoco.scene import HFIELD_PAD, VehicleSlots, build_mjcf
+
+    lib = AssetLibrary("procedural")
+    w = build_world(small_cfg(3, terrain="steep"), with_meshes=False, assets=lib)
+    xs, ys, h = w.terrain.grid(8.0, HFIELD_PAD)
+    xmin, ymin, xmax, ymax = w.bounds
+    assert xs[0] <= xmin - HFIELD_PAD and xs[-1] >= xmax + HFIELD_PAD and ys[0] <= ymin - HFIELD_PAD
+    m = mujoco.MjModel.from_xml_path(build_mjcf(w, str(tmp_path), lib, VehicleSlots(npc=0, parked=False, props=False)))
+    hf = m.geom("ground_collision")
+    lo_x = m.geom_pos[hf.id][0] - m.hfield_size[0][0]
+    hi_y = m.geom_pos[hf.id][1] + m.hfield_size[0][1]
+    assert lo_x <= xmin - HFIELD_PAD + 0.01 and hi_y >= ymax + HFIELD_PAD - 0.01  # the MJCF keeps 2 decimals
