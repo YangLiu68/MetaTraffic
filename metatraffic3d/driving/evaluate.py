@@ -11,6 +11,8 @@ infractions per km. Same seeds and weather for every driver.
 water, deep lanes, manhole fountains). Extra metrics: fountains hit, deep-water entries,
 wading-speed violations, blocking events, seconds spent blocking, drowned engines, and the
 delay the car caused to the cars queued behind it while stopped.
+``--scenario rain``: every episode is rainy (wet grip, rain on the camera) without forcing a
+flood onto the route, to tell what the rain costs a driver from what the water costs.
 """
 
 from __future__ import annotations
@@ -80,10 +82,11 @@ def main(argv=None) -> None:
     ap.add_argument("--route", type=float, nargs=2, default=[300.0, 800.0], help="route length range (m)")
     ap.add_argument("--out", default="runs/eval.json")
     ap.add_argument("--two-pedals", action="store_true", help="use raw throttle and brake (no one-pedal rule)")
-    ap.add_argument("--scenario", choices=["standard", "flood"], default="standard",
-                    help="flood: rain and a flooded street with manhole fountains on every route")  # fmt: skip
+    ap.add_argument("--scenario", choices=["standard", "rain", "flood"], default="standard",
+                    help="rain: every episode rainy; flood: rain and a flooded street with manhole fountains on "
+                         "every route")  # fmt: skip
     a = ap.parse_args(argv)
-    options = {"flood": True} if a.scenario == "flood" else None
+    options = {"standard": None, "rain": {"weather": "rain", "flood": False}, "flood": {"flood": True}}[a.scenario]
     from .policy import load_policy
 
     drivers = {d: ("expert" if d == "expert" else load_policy(d, one_pedal=not a.two_pedals)) for d in a.drivers}

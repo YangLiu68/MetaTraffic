@@ -192,6 +192,29 @@ def test_autopilot_sees_a_fountain_deep_inside_the_water(small_world):
     assert ex._lane_cost(tr.veh, fountain, shallow.id) < 100.0
 
 
+def test_autopilot_changes_lanes_gently_from_a_standstill(small_world):
+    # a flood episode can start in the fountain lane: the autopilot pulls away toward the
+    # shallow lane with a gentle steer, not at full lock (an agent copying it would turn off the road)
+    pytest.importorskip("mujoco")
+    from metatraffic3d.backends.mujoco.vehicle import EgoState
+    from metatraffic3d.driving.ego import EgoTracker
+    from metatraffic3d.driving.expert import ExpertDriver
+
+    sim = _sim(small_world, seed=5)
+    net = sim.net
+    de = max((d for d in net.dedges.values() if len(d.drive) >= 2), key=lambda d: min(net.lanes[i].length for i in d.drive))
+    shallow, fountain = (net.lanes[i] for i in de.drive[:2])
+    sim.static_blocks.setdefault(fountain.id, []).append((30.0, 44.0))  # a fountain 15 m ahead
+    tr = EgoTracker(sim)
+    tr.spawn(fountain.id, 15.0, (de.id ^ 1, 10.0))
+    ex = ExpertDriver(tr)
+    x, y, h = tr.pose_on_lane(fountain.id, 15.0)
+    st = EgoState(0.0, 800.0, "1", 0.0, False, x, y, 0.0, h, 0.0, 0.0, 0.0, 0.0)
+    steer = ex.act(st)[0]
+    assert ex.lc_lane == shallow.id  # it does move over
+    assert 0.05 < abs(steer) < 0.35
+
+
 @pytest.mark.slow
 def test_driving_env_flood_scenario(small_world, tmp_path):
     pytest.importorskip("mujoco")

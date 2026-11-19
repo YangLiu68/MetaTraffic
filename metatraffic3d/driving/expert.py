@@ -27,6 +27,7 @@ from ..traffic.sim import LANE
 from .ego import EgoTracker
 
 LOOK = 75.0  # m: closures and water this far ahead decide the lane
+CHANGE_LOOK = 12.0  # m: shortest pure-pursuit look-ahead while changing lanes (see ``act``)
 
 
 class ExpertDriver:
@@ -81,12 +82,12 @@ class ExpertDriver:
             self.lc_lane = None
         return tr.path_ahead(80.0)
 
-    def _steer(self, st: EgoState, path: np.ndarray) -> float:
+    def _steer(self, st: EgoState, path: np.ndarray, min_look: float = 5.0) -> float:
         pl = Polyline(path)
         rx = st.x - math.cos(st.yaw) * WHEEL_BASE / 2
         ry = st.y - math.sin(st.yaw) * WHEEL_BASE / 2
         s0, _ = pl.project((rx, ry))
-        ld = float(np.clip(4.0 + 0.55 * abs(st.speed), 5.0, 22.0))
+        ld = float(np.clip(4.0 + 0.55 * abs(st.speed), min_look, 22.0))
         tx, ty = pl.point_at(s0 + ld)
         if s0 + ld > pl.length:  # extend straight past the end of the known path
             h = pl.end_heading
@@ -147,7 +148,12 @@ class ExpertDriver:
 
     # ---------------------------------------------------------------- action
     def act(self, st: EgoState, dt: float = 0.1) -> tuple[float, float, float, int]:
-        steer = self._steer(st, self._target_path())
+        path = self._target_path()
+        # a lane change spreads over 15-20 m whatever the speed: at the short look-ahead of a
+        # slow car it would start from a standstill at nearly full lock and counter-steer at
+        # once, which the autopilot survives but an agent imitating it overshoots (it copies
+        # the lock, misses the counter-steer and turns off the road)
+        steer = self._steer(st, path, CHANGE_LOOK if self.lc_lane is not None else 5.0)
         throttle, brake = self._pedals(st, dt)
         self.gear = auto_gear(self.gear if not st.shifting else self.gear, st.speed, throttle)
         return steer, throttle, brake, GEARS.index(self.gear)

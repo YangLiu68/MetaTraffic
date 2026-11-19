@@ -100,6 +100,13 @@ gear, the route command, route progress, the controls and the rule monitor.
     residential street.</sub></td>
   </tr>
   <tr>
+    <td><img src="docs/media/flood_fountains.gif" alt="Flooded street with manhole fountains"/></td>
+    <td><sub><b>Flooded street with manhole fountains</b> (the Oak Street scenario): the
+    autopilot sees low boils of foam ahead in the kerb lane, keeps to the shallow lane next to
+    the centre line and wades through at 13 km/h, pushing a bow wave. The HUD's last line shows
+    the water depth, the distance to the nearest fountain and the seconds spent blocking.</sub></td>
+  </tr>
+  <tr>
     <td colspan="2"><img src="docs/media/camera_rig_rain.gif" alt="Eight-camera rig in rain on a hilly city"/></td>
   </tr>
   <tr>
@@ -463,9 +470,11 @@ scenario an agent can learn from cameras alone:
 * **Teacher**: the autopilot weighs every lane of the street for closures (works, fountains,
   deep water) and water depth over the next 75 m, and for closures over the whole stretch of
   water ahead (a fountain 50 m into the flood must not lure it into a lane it would have to
-  leave again in the water), changes one lane at a time toward the best,
-  takes its speed from the lane it is moving into while changing, and keeps rolling at wading
-  speed. The same logic lets it drive around road works instead of waiting behind them.
+  leave again in the water), changes one lane at a time toward the best, spreading each change
+  over 15-20 m even when pulling away from a standstill (at the short look-ahead of a slow car
+  it would steer at nearly full lock and counter-steer at once; an agent imitating that copies
+  the lock, misses the counter-steer and turns off the road), takes its speed from the lane it
+  is moving into while changing, and keeps rolling at wading speed. The same logic lets it drive around road works instead of waiting behind them.
 * **Using it**: `DrivingEnv(..., flood_share=0.3)` makes 30% of episodes rainy with a flood on
   the route (the episode starts on a street that floods, ahead of the car);
   `reset(options={"flood": True})` forces one; `collect --flood-share`, `rl --flood-share`,
@@ -488,7 +497,11 @@ scenario an agent can learn from cameras alone:
   kilometre. Reference on the standard protocol (cities 6 and 2, 5 routes each of 300-800 m,
   150 s limit): the privileged autopilot completes 70% of the route on average with zero
   collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
-  deep-water entries, drowned engines, seconds spent blocking and the delay caused to others.
+  deep-water entries, drowned engines, seconds spent blocking and the delay caused to others;
+  on it the autopilot completes 78% of the route (3 of 10 routes to the end) with no fountain
+  hit, no deep-water entry, no wading-speed violation and under 1 s of blocking per route.
+  `--scenario rain` makes every route rainy without forcing a flood onto it, to separate what
+  the rain costs from what the water costs.
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
   `--policy` it replays any evaluation route with an agent checkpoint instead of the autopilot.
 
