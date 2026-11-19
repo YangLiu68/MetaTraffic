@@ -70,6 +70,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         "reward": np.array([m[0] for m in meta], np.float32), "reason": str(reason),
         "by_policy": np.array(by_policy, bool),
         "weather": env.weather, "infractions": json.dumps(info["privileged"]["infractions"]),
+        "scenario": env.scenario,
     }  # fmt: skip
 
 
@@ -87,6 +88,8 @@ def main(argv=None) -> None:
     ap.add_argument("--segment", type=float, default=3.0, help="DAgger: mean seconds between hand-overs")
     ap.add_argument("--noise-policy", type=float, default=0.15, help="DART noise on expert stretches in DAgger")
     ap.add_argument("--tag", default=None, help="file name tag (default: the driver)")
+    ap.add_argument("--flood-share", type=float, default=0.0,
+                    help="share of episodes that are rainy with a flooded street (fountains, deep lanes) on the route")  # fmt: skip
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     policy = None
@@ -99,7 +102,7 @@ def main(argv=None) -> None:
         cfg.map.seed = map_seed
         assets = AssetLibrary("auto")
         world = build_world(cfg, assets=assets)
-        env = DrivingEnv(cfg, world, assets=assets, seed=map_seed)
+        env = DrivingEnv(cfg, world, assets=assets, seed=map_seed, flood_share=a.flood_share)
         for ep in range(a.start, a.start + a.episodes):
             path = os.path.join(a.out, f"map{map_seed}_{a.tag or a.driver}_ep{ep:04d}.npz")
             if os.path.exists(path):
@@ -111,6 +114,7 @@ def main(argv=None) -> None:
             np.savez(path, **rec)
             n = len(rec["state"])
             print(f"map {map_seed} ep {ep}: {n} steps ({rec['by_policy'].mean():.0%} policy), {rec['reason']}, {rec['weather']}, "
+                  f"{rec['scenario']}, "
                   f"{n / (time.time() - t0):.1f} steps/s, {os.path.getsize(path) / 1e6:.1f} MB", flush=True)  # fmt: skip
 
 

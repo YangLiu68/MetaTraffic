@@ -87,6 +87,8 @@ def main(argv=None) -> None:
     ap.add_argument("--critic-warmup", type=int, default=2, help="rollouts that train only value + BC")
     ap.add_argument("--minibatch", type=int, default=32, help="PPO minibatch (memory: attention over ~250 tokens)")
     ap.add_argument("--init-std", type=float, default=0.1, help="starting exploration std (steer, pedal)")
+    ap.add_argument("--flood-share", type=float, default=0.0,
+                    help="share of episodes that are rainy with a flooded street (fountains, deep lanes) on the route")  # fmt: skip
     a = ap.parse_args(argv)
     import math
 
@@ -109,7 +111,7 @@ def main(argv=None) -> None:
         cfg = SimConfig()
         cfg.map.seed = s
         assets = AssetLibrary("auto")
-        envs.append(DrivingEnv(cfg, build_world(cfg, assets=assets), assets=assets, seed=s))
+        envs.append(DrivingEnv(cfg, build_world(cfg, assets=assets), assets=assets, seed=s, flood_share=a.flood_share))
     env_i, ep_seed = 0, 500_000
     env = envs[0]
     obs, info = env.reset(seed=ep_seed)
@@ -157,7 +159,8 @@ def main(argv=None) -> None:
             obs, cur = obs2, nxt
             if term or trunc:
                 episodes.append({"return": ep_ret, "len": ep_len, "reason": info["reason"], "map": a.seeds[env_i],
-                                 "infractions": len(info["privileged"]["infractions"])})  # fmt: skip
+                                 "infractions": len(info["privileged"]["infractions"]),
+                                 "scenario": info["privileged"]["scenario"]})  # fmt: skip
                 ep_ret, ep_len = 0.0, 0
                 env_i = int(rng.integers(len(envs)))
                 env = envs[env_i]

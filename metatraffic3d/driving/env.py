@@ -10,9 +10,17 @@ Action (direct control, no speed set-points):
     {"control": Box([-1, 0, 0], [1, 1, 1]) = steer, throttle, brake,  "gear": Discrete(7) = R N 1 2 3 4 5}
 
 Each step = 0.1 s: traffic, pedestrians and incidents advance, then 50 MuJoCo physics steps of
-the ego car (drivetrain, tyres, slopes, weather friction). Episodes end on arrival, a
-collision, leaving the road for 2 s, getting stuck for 60 s, or the time limit.
-``info["privileged"]`` carries the expert's action and the infractions for training/eval.
+the ego car (drivetrain, tyres, slopes, weather friction, standing water). Episodes end on
+arrival, a collision, leaving the road for 2 s, a flooded engine, getting stuck for 60 s, or
+the time limit. ``info["privileged"]`` carries the expert's action and the infractions for
+training/eval.
+
+Floods (rain only, see ``traffic/flood.py``): standing water drags on the car, makes it
+aquaplane above wading speed and kills the engine when deeper than the air intake; manhole
+fountains shove the car and are penalised like a minor collision; and stopping in the water
+or anywhere traffic could flow ("blocking", the failure of an automated car that freezes in the
+one passable lane) is penalised too. ``flood_share`` makes a share of episodes rainy with a
+flood on the route; ``reset(options={"flood": True})`` forces one.
 """
 
 from __future__ import annotations
@@ -31,7 +39,8 @@ from ..backends.mujoco.vehicle import GEARS, EgoCar
 from ..config import SimConfig
 from ..traffic.demand import demand_weights
 from ..traffic.events import IncidentManager
-from ..traffic.sim import TrafficSim
+from ..traffic.flood import DEEP, GEYSER_RADIUS, STALL, WADE_SPEED, box_distance
+from ..traffic.sim import LANE, TrafficSim
 from ..world import World, build_world
 from .cameras import RIG, cameras_xml, fovy
 from .ego import EgoTracker
@@ -41,6 +50,14 @@ COMMANDS = ("follow", "left", "right", "straight", "uturn", "arrive")
 DEFAULT_CAMERAS = ("front_main", "pillar_left", "pillar_right", "rear")
 NO_ROUTE = 1e4  # "remaining distance" when no route to the destination exists
 WEATHER_P = {"clear": 0.4, "overcast": 0.15, "dusk": 0.12, "night": 0.13, "rain": 0.12, "fog": 0.08}
+# Each penalty outweighs the time that breaking the rule saves: a full stop at a stop sign delays
+# ~3 reward of progress, waiting out a red light up to ~9 (gamma 0.99), creeping through a
+# flood instead of racing up to ~3, a lane change around a fountain nothing.
+PENALTIES = {"collision": 20.0, "red_light": 10.0, "stop_sign": 5.0, "wrong_way": 0.5, "off_road": 0.3,
+             "speeding": 0.05, "route_deviation": 0.5, "geyser": 10.0, "deep_water": 3.0, "blocking": 1.0}  # fmt: skip
+FLOODED_PENALTY = 20.0  # engine drowned: the car is out, like a crash
+WATER_SPEED_COST = 0.02  # per step and m/s above wading speed in standing water
+BLOCK_GRACE = 5.0  # seconds stopped without a reason before it counts as blocking
 
 
 class DrivingEnv:
@@ -50,7 +67,7 @@ class DrivingEnv:
                  image_size: tuple[int, int] = (160, 96), weather: str | None = None, incidents: bool = True,
                  max_seconds: float = 240.0, route_m: tuple[float, float] = (500.0, 1400.0),
                  out_dir: str | None = None, assets: AssetLibrary | None = None, seed: int = 0,
-                 shadows: bool = False) -> None:  # fmt: skip
+                 shadows: bool = False, floods: bool = True, flood_share: float = 0.0) -> None:  # fmt: skip
         self.cfg = cfg or SimConfig()
         self.world = world or build_world(self.cfg)
         self.cameras = tuple(cameras)
@@ -59,11 +76,12 @@ class DrivingEnv:
         self.max_seconds = max_seconds
         self.shadows = shadows
         self.route_m = route_m
+        self.flood_share = flood_share  # share of episodes that are rainy with a flood on the route
         self.dt = 0.1
         self.substeps = 50
         self.sim = TrafficSim(self.world.net, self.cfg, demand_weights(self.world), seed=seed)
         self.sim.height = self.world.terrain.height
-        self.incidents = IncidentManager(self.sim, seed) if incidents else None
+        self.incidents = IncidentManager(self.sim, seed, floods=floods) if incidents else None
         self.sim.incidents = self.incidents
         self.tracker = EgoTracker(self.sim)
         road = self.world.roads
@@ -71,7 +89,7 @@ class DrivingEnv:
         self.tracker.road = road
         out_dir = out_dir or tempfile.mkdtemp(prefix="metatraffic3d_")
         slots = VehicleSlots(parked=True, pedestrians=self.cfg.traffic.num_pedestrians, props=True, ego=True,
-                             ego_cameras=cameras_xml("ego"), spot_types=self.sim.spot_type)  # fmt: skip
+                             ego_cameras=cameras_xml("ego"), spot_types=self.sim.spot_type, flood=floods)  # fmt: skip
         self.city = MujocoCity(self.world, out_dir, npc=self.cfg.traffic.num_npc + 10, slots=slots, assets=assets)
         self.model, self.data = self.city.model, self.city.data
         self.car = EgoCar(self.model, self.data)
@@ -123,21 +141,37 @@ class DrivingEnv:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         seed = int(self.rng.integers(2**31))
+        options = options or {}
+        weather = options.get("weather") or self.fixed_weather or str(
+            self.rng.choice(list(WEATHER_P), p=list(WEATHER_P.values())))  # fmt: skip
+        flood = options.get("flood")
+        if flood is None:
+            flood = self.flood_share > 0 and bool(self.rng.random() < self.flood_share)
+        flood = bool(flood) and self.incidents is not None and self.incidents.floods
+        if flood:
+            weather = "rain"  # cloudbursts flood streets
         sim = self.sim
         sim.reset(seed=seed)
+        sim.set_weather(weather)  # before the incidents: rain floods streets
         if self.incidents is not None:
             self.incidents.reset(seed)
-        weather = (options or {}).get("weather") or self.fixed_weather or str(
-            self.rng.choice(list(WEATHER_P), p=list(WEATHER_P.values())))  # fmt: skip
-        sim.set_weather(weather)
         self.city.set_weather(weather)
         flags = self.renderer.scene.flags
         flags[mujoco.mjtRndFlag.mjRND_FOG] = WEATHERS[weather].fog is not None
         flags[mujoco.mjtRndFlag.mjRND_SKYBOX] = weather not in ("night",)
         flags[mujoco.mjtRndFlag.mjRND_SHADOW] = self.shadows and weather in ("clear", "dusk")
-        for _ in range(int((options or {}).get("warmup", 20))):  # let traffic settle a little
+        for _ in range(int(options.get("warmup", 20))):  # let traffic settle a little
             sim.step(1.0)
-        lane_id, s, dest = self._pick_route()
+        self.scenario = "standard"
+        if flood:  # start near the beginning of a street that can flood, and flood it ahead
+            starts = [d for d in sim.router.ids if self.incidents.floodable(self.world.net.dedges[d])]
+            for _ in range(30 if starts else 0):
+                lane_id, s, dest = self._pick_route(starts)
+                if self.incidents.flood_on_route(self._route_path(lane_id, dest), lane_id, s) is not None:
+                    self.scenario = "flood"
+                    break
+        if self.scenario != "flood":
+            lane_id, s, dest = self._pick_route()
         v = self.tracker.spawn(lane_id, s, dest)
         x, y, h = self.tracker.pose_on_lane(lane_id, s)
         mujoco.mj_resetData(self.model, self.data)
@@ -152,6 +186,8 @@ class DrivingEnv:
         pitch = math.atan2(zb - zf, 2.8) if lz == 0 else 0.0  # on the ground, sit on the slope
         roll = math.atan2(zl - zr, 1.6) if lz == 0 else 0.0
         self.car.place(x, y, max(zf, zb, zl, zr) + lz, h, speed=0.0, pitch=pitch, roll=roll)
+        self.mu = WEATHERS[weather].friction
+        self.car.set_friction(self.mu)  # the tyres have contact priority: this is the road's grip
         mujoco.mj_forward(self.model, self.data)
         self.car.act(0.0, 0.0, 1.0, "1")
         for _ in range(250):  # settle onto the ground with the brakes on
@@ -166,17 +202,32 @@ class DrivingEnv:
         self.episode += 1
         self._prev_remaining = self._route_m = self._remaining()
         self._prev_hits: set[str] = set()
+        self.depth = 0.0
+        self._in_deep = False
+        self._geysers_touched: set[int] = set()
+        self.block_time = 0.0
+        self.blocking_s = 0.0
+        self.induced_delay = 0.0
         self.ego_vehicle = v
         return self._observe(), self._info(None)
 
-    def _pick_route(self):
+    def _route_path(self, lane_id: int, dest: tuple[int, float]) -> list[int]:
+        """Streets the ego will drive from ``lane_id`` to ``dest`` (as the simulation plans it)."""
+        net, r = self.world.net, self.sim.router
+        dest_de, dest_s = dest
+        length = max(net.lanes[net.dedges[dest_de].drive[0]].length, 1e-3)
+        return r.path(net.lanes[lane_id].dedge, r.cost_to_go(dest_de, min(dest_s / length, 1.0)), dest_de, max_len=200)
+
+    def _pick_route(self, starts: list[int] | None = None):
+        """Start lane, position and destination. ``starts``: streets to start on, any lane, near
+        the beginning (the flood scenario floods the street ahead)."""
         sim, net = self.sim, self.world.net
         for _ in range(200):
-            de = net.dedges[int(self.rng.choice(sim.router.ids))]
-            lane = net.lanes[de.drive[0]]
+            de = net.dedges[int(self.rng.choice(starts or sim.router.ids))]
+            lane = net.lanes[de.drive[int(self.rng.integers(len(de.drive))) if starts else 0]]
             if lane.length < 45 or de.id in sim.closed_dedges or lane.id in sim.static_blocks:
                 continue
-            s = float(self.rng.uniform(12.0, lane.length - 20.0))
+            s = float(self.rng.uniform(12.0, min(30.0, lane.length - 20.0) if starts else lane.length - 20.0))
             if not sim._gap_for_pullout(lane.id, s - 2.3, 4.6):
                 continue
             x, y, _ = lane.path.pose_at(s)
@@ -227,6 +278,7 @@ class DrivingEnv:
         self.city.sync(sim, incidents=self.incidents)
         steer, throttle, brake = np.asarray(action["control"], float)
         self.car.act(steer, throttle, brake, int(action["gear"]))
+        self._water_physics(st0)
         hits = set()
         for _ in range(self.substeps):
             self.car.apply(0.002)
@@ -253,18 +305,18 @@ class DrivingEnv:
             self._route_m = remaining
         self.offroad_time = self.offroad_time + self.dt if getattr(tr, "offroad", False) else 0.0
         reward = 0.1 * progress - 0.001 * abs(st.accel) - 0.002 * abs(st.yaw_rate)
-        # Each penalty outweighs the time that breaking the rule saves: a full stop at a stop sign
-        # delays ~3 reward of progress, waiting out a red light up to ~9 (gamma 0.99).
-        penalties = {"collision": 20.0, "red_light": 10.0, "stop_sign": 5.0, "wrong_way": 0.5, "off_road": 0.3,
-                     "speeding": 0.05, "route_deviation": 0.5}  # fmt: skip
+        reward -= self._flood_checks(st)
         recent = [e for e in tr.inf.events if e["t"] >= sim.time - self.dt + 1e-6]
-        reward -= sum(penalties.get(e["kind"], 0.0) for e in recent)
+        reward -= sum(PENALTIES.get(e["kind"], 0.0) for e in recent)
         terminated, truncated, reason = False, False, None
         if tr.ctrl.arrived:
             terminated, reason = True, "arrived"
             reward += 10.0
         elif hits & {"vehicle", "pedestrian", "parked_car"}:
             terminated, reason = True, "collision"
+        elif self.car.engine_dead:
+            terminated, reason = True, "flooded"
+            reward -= FLOODED_PENALTY
         elif self.offroad_time >= 2.0:
             terminated, reason = True, "off_road"
         elif tr.veh.still > 60.0:
@@ -274,6 +326,74 @@ class DrivingEnv:
         info = self._info(expert)
         info["reason"] = reason
         return self._observe(), float(reward), terminated, truncated, info
+
+    # ------------------------------------------------------------------ floods
+    def _water_physics(self, st) -> None:
+        """Water drag, aquaplaning and fountain pushes for the coming physics steps."""
+        car, flood = self.car, self.sim.flood
+        car.water_depth = self.depth
+        mu = self.mu
+        if self.depth > 0.02 and abs(st.speed) > 8.0:  # aquaplaning: the tyres lose the road
+            mu *= float(np.clip(1.0 - (abs(st.speed) - 8.0) / 12.0, 0.3, 1.0))
+        car.set_friction(mu)
+        car.push[:] = 0.0
+        if not flood.geysers:
+            return
+        d, g = flood.nearest_geyser(st.x, st.y)
+        if g is None or d > GEYSER_RADIUS + 4.0:
+            return
+        dist = box_distance(g.x, g.y, st.x, st.y, st.yaw, self.tracker.length, 1.85)
+        if dist < GEYSER_RADIUS:  # the jet's momentum flux lifts the car and the spray shoves it aside
+            f = g.thrust(self.sim.time) * float(np.clip(1.0 - dist / GEYSER_RADIUS, 0.0, 1.0))
+            ax, ay = st.x - g.x, st.y - g.y
+            n = math.hypot(ax, ay) or 1.0
+            car.push[:3] = (0.3 * f * ax / n, 0.3 * f * ay / n, f)
+            car.push[5] = 0.2 * f * (1 if math.sin(3.1 * self.sim.time + g.phase) > 0 else -1)
+
+    def _flood_checks(self, st) -> float:
+        """Water depth, fountain contact, deep water, wading speed and blocking; returns a cost."""
+        sim, tr, flood = self.sim, self.tracker, self.sim.flood
+        v, t = tr.veh, sim.time
+        cost = 0.0
+        self.depth = 0.0
+        if flood and v.on == LANE:
+            self.depth = flood.depth(v.elem, v.s - tr.length / 2)
+        if flood.geysers:
+            touched = {id(g) for g in flood.geysers
+                       if box_distance(g.x, g.y, st.x, st.y, st.yaw, tr.length, 1.85) < GEYSER_RADIUS}  # fmt: skip
+            if touched - self._geysers_touched:
+                tr.inf.add("geyser", t)
+            self._geysers_touched = touched
+        deep = self.depth >= DEEP
+        if deep and not self._in_deep:
+            tr.inf.add("deep_water", t, depth=round(self.depth, 2))
+        self._in_deep = deep
+        if self.depth >= STALL and abs(st.speed) > 0.5:
+            self.car.engine_dead = True  # water in the air intake
+        if self.depth > 0.02 and abs(st.speed) > WADE_SPEED * 1.2:
+            cost += WATER_SPEED_COST * (abs(st.speed) - WADE_SPEED)
+            tr._flag("water_speed", t, cooldown=2.0)
+        # Blocking: stopped although nothing ahead is in the way, either in the flood (the lane
+        # others need) or where the traffic model would already drive on.
+        gap = self._leader_gap()
+        in_flood = bool(flood) and v.on == LANE and (self.depth > 0.02 or flood.depth_ahead(v.elem, v.s, 20.0) > 0.02)
+        stopped = abs(st.speed) < 0.3 and not tr.ctrl.arrived
+        if stopped and ((in_flood and gap > 12.0) or v.a > 0.5):
+            self.block_time += self.dt
+            if self.block_time >= BLOCK_GRACE:
+                self.blocking_s += self.dt
+                tr._flag("blocking", t, cooldown=5.0)
+        else:
+            self.block_time = 0.0
+        if stopped and v.on == LANE:  # cars queued behind a stopped ego
+            queued = sum(1 for o in sim.lane_veh[v.elem] if o is not v and 0 < v.s - o.s < 60.0 and o.v < 0.5)
+            self.induced_delay += queued * self.dt
+        return cost
+
+    def _leader_gap(self) -> float:
+        v, sim = self.tracker.veh, self.sim
+        lst = sim.lane_veh[v.elem] if v.on == LANE else sim.conn_veh[v.elem]
+        return min((o.s - o.length - v.s for o in lst if o is not v and o.s > v.s), default=math.inf)
 
     # ------------------------------------------------------------------ observation
     def render_cameras(self, names=None, size: tuple[int, int] | None = None) -> dict[str, np.ndarray]:
@@ -309,7 +429,9 @@ class DrivingEnv:
         return {"privileged": {"expert": expert, "infractions": list(self.tracker.inf.events),
                                "remaining_m": self._prev_remaining if hasattr(self, "_prev_remaining") else None,
                                "pose": (st.x, st.y, st.yaw), "speed": st.speed, "weather": getattr(self, "weather", None),
-                               "time": self.sim.time}}  # fmt: skip
+                               "time": self.sim.time, "scenario": getattr(self, "scenario", None),
+                               "water_depth": getattr(self, "depth", 0.0), "blocking_s": getattr(self, "blocking_s", 0.0),
+                               "induced_delay_s": getattr(self, "induced_delay", 0.0)}}  # fmt: skip
 
     def close(self) -> None:
         self.renderer.close()

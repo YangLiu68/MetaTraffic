@@ -42,3 +42,39 @@ def test_gravity_slows_it_uphill():
     flat = _run(5, lambda s, g: (0.0, 0.5, 0.0, auto_gear(s.gear, s.speed, 0.5)))
     hill = _run(5, lambda s, g: (0.0, 0.5, 0.0, auto_gear(s.gear, s.speed, 0.5)), slope=0.12)
     assert hill.speed < flat.speed - 2.0
+
+
+def _coast(depth=0.0, speed=14.0, mu=None, brake=0.0, dead=False, throttle=0.0, seconds=4.0):
+    xml = (f'<mujoco><compiler angle="radian"/><option timestep="0.002" integrator="implicitfast"/>'
+           f'<worldbody><geom type="plane" size="500 500 1" contype="1" conaffinity="1"/>{ego_xml()}</worldbody>'
+           f'<actuator>{ego_actuators()}</actuator></mujoco>')  # fmt: skip
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    car = EgoCar(m, d)
+    car.place(0, 0, 0.1, 0.0, speed)
+    if mu is not None:
+        car.set_friction(mu)
+    car.water_depth, car.engine_dead = depth, dead
+    car.act(0.0, throttle, brake, "1" if throttle else "3")
+    for _ in range(int(seconds / 0.002)):
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    return car.state(0.05)
+
+
+def test_standing_water_drags_and_deep_water_more():
+    dry, shallow, deep = _coast(), _coast(depth=0.06), _coast(depth=0.3)
+    assert dry.speed > shallow.speed > deep.speed
+    assert deep.speed < 3.0
+
+
+def test_tyre_grip_follows_set_friction():
+    # the ground geom says 1.0; the tyres have contact priority, so a wet road brakes longer
+    dry, wet = _coast(brake=1.0, mu=1.0), _coast(brake=1.0, mu=0.65)
+    assert abs(dry.speed) < 0.3 and abs(wet.speed) < 0.3
+    assert wet.x > dry.x + 2.0
+
+
+def test_drowned_engine_gives_no_drive():
+    st = _coast(speed=0.0, throttle=1.0, dead=True, seconds=2.0)
+    assert abs(st.speed) < 0.2

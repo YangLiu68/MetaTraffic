@@ -6,6 +6,12 @@ closures and the car ahead) and outputs the same direct controls the learned pol
 produce: steer, throttle, brake and gear. Like the CARLA autopilot used by LBC / Roach /
 TransFuser, it is a rule-based driver; the camera policy learns to imitate it, then RL
 improves on it.
+
+Lane choice weighs, for every lane of the street, closures ahead (road works, manhole fountains,
+deep water), the deepest water ahead and whether the lane allows the planned turn, and changes
+one lane at a time toward the best. While changing lanes it takes its speed from the lane it is
+moving into, so a closed lane ahead makes it go around instead of stopping in front of it, and
+it keeps rolling at wading speed through floods rather than freezing in them.
 """
 
 from __future__ import annotations
@@ -16,8 +22,11 @@ import numpy as np
 
 from ..backends.mujoco.vehicle import GEARS, STEER_MAX, WHEEL_BASE, EgoState, auto_gear
 from ..geometry import Polyline, offset_points
+from ..traffic.flood import GEYSER_RADIUS, box_distance
 from ..traffic.sim import LANE
 from .ego import EgoTracker
+
+LOOK = 75.0  # m: closures and water this far ahead decide the lane
 
 
 class ExpertDriver:
@@ -33,18 +42,30 @@ class ExpertDriver:
         self.lc_lane: int | None = None
 
     # ---------------------------------------------------------------- lateral
+    def _lane_cost(self, v, lane, li: int) -> float:
+        """How bad lane ``li`` of the current street is: closures, water, the planned turn, distance."""
+        sim, net = self.tr.sim, self.tr.net
+        tgt = net.lanes[li]
+        s = v.s * tgt.length / max(lane.length, 1e-3)
+        cost = 0.05 * abs(tgt.index - lane.index)
+        if sim.static_block_ahead(li, s) < LOOK:
+            cost += 100.0
+        cost += 10.0 * sim.flood.depth_ahead(li, s, LOOK)
+        if v.next_de is not None and v.next_de not in tgt.out_conns:
+            cost += 1.0
+        return cost
+
     def _target_path(self) -> np.ndarray:
         tr, v, net = self.tr, self.tr.veh, self.tr.net
         if v.on == LANE:
             lane = net.lanes[v.elem]
             de = net.dedges[lane.dedge]
-            # lane change needed for the planned turn?
-            if len(de.drive) > 1 and v.next_de is not None and v.next_de not in lane.out_conns and not v.granted:
-                ok = [li for li in de.drive if v.next_de in net.lanes[li].out_conns]
-                if ok:
+            if len(de.drive) > 1 and not v.granted:  # move toward the best lane, one lane at a time
+                costs = {li: self._lane_cost(v, lane, li) for li in de.drive}
+                best = min(costs, key=costs.get)
+                if costs[best] < costs[lane.id] - 0.02:
                     k = lane.index
-                    tk = min((net.lanes[li].index for li in ok), key=lambda t: abs(t - k))
-                    nxt = de.drive[k + (1 if tk > k else -1)]
+                    nxt = de.drive[k + (1 if net.lanes[best].index > k else -1)]
                     s_new = v.s * net.lanes[nxt].length / max(lane.length, 1e-3)
                     if self.lc_lane == nxt or tr.sim._gap_for_change(nxt, s_new, v):
                         self.lc_lane = nxt
@@ -71,12 +92,22 @@ class ExpertDriver:
 
     # ---------------------------------------------------------------- longitudinal
     def _pedals(self, st: EgoState, dt: float) -> tuple[float, float]:
-        v = self.tr.veh
-        lane = self.tr.net.lanes[v.elem] if v.on == LANE else None
-        limit = lane.speed_limit if lane is not None else self.tr.net.connectors[v.elem].speed_limit
+        v, sim, net = self.tr.veh, self.tr.sim, self.tr.net
+        lane = net.lanes[v.elem] if v.on == LANE else None
+        limit = lane.speed_limit if lane is not None else net.connectors[v.elem].speed_limit
         a_adv = float(np.clip(v.a, -8.0, 2.5))
+        if lane is not None:
+            limit = min(limit, sim.flood.limit(lane.id, v.s))
+            if self.lc_lane is not None:  # changing lanes: go by the lane we move into (and the car ahead)
+                s_new = v.s * net.lanes[self.lc_lane].length / max(lane.length, 1e-3)
+                a_new = sim.lane_advice(v, self.lc_lane, s_new)
+                a_cur = sim.lane_advice(v, lane.id, v.s, blocks=False)
+                a_adv = float(np.clip(min(a_new, a_cur), -8.0, 2.5))
+                limit = min(limit, sim.flood.limit(self.lc_lane, s_new))
         cmd, dist = self.tr.command()
         v_ref = float(np.clip(st.speed + a_adv * 0.6, 0.0, limit))
+        if self._fountain_ahead(st):
+            v_ref = 0.0
         if cmd in ("left", "right", "uturn") and dist < 25:
             v_ref = min(v_ref, 6.0)
         err = v_ref - st.speed
@@ -90,6 +121,22 @@ class ExpertDriver:
         self.integral = float(np.clip(self.integral + err * dt, -3.0, 3.0))
         throttle = 0.12 * err + 0.05 * self.integral + 0.03 * grade + 0.04 * v_ref / 10.0
         return float(np.clip(throttle, 0.0, 1.0)), 0.0
+
+    def _fountain_ahead(self, st: EgoState) -> bool:
+        """Would the car touch a manhole fountain within the next second or so on its heading?"""
+        flood = self.tr.sim.flood
+        if not flood.geysers or st.speed < 0.3:
+            return False
+        d, _ = flood.nearest_geyser(st.x, st.y)
+        if d > 25.0:
+            return False
+        c, s = math.cos(st.yaw), math.sin(st.yaw)
+        reach = min(max(st.speed * 1.2, 2.0), 12.0)
+        for g in flood.geysers:
+            for ahead in (reach / 2, reach):
+                if box_distance(g.x, g.y, st.x + c * ahead, st.y + s * ahead, st.yaw, self.tr.length, 1.85) < GEYSER_RADIUS + 0.2:
+                    return True
+        return False
 
     # ---------------------------------------------------------------- action
     def act(self, st: EgoState, dt: float = 0.1) -> tuple[float, float, float, int]:

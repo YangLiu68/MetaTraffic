@@ -25,6 +25,7 @@ import numpy as np
 
 from ..config import SimConfig
 from ..roads import RoadNetwork
+from .flood import FloodMap
 from .pedestrians import PedestrianSim
 from .router import Router
 from .vehicles import TYPES, sample_parked_type, sample_type
@@ -137,6 +138,7 @@ class TrafficSim:
                            net.dedges[net.lanes[c.to_lane].dedge].edge) for c in net.connectors]  # fmt: skip
         self.height = None  # optional terrain height function h(x, y) for slopes
         self.incidents = None  # optional events.IncidentManager
+        self.flood = FloodMap()  # standing water and manhole geysers (filled by the incident manager)
         # kerb (parking lane) bookkeeping
         self.kerb_spots = {lane.id: lane.spots for lane in net.lanes if lane.kind == "park" and lane.spots}
         trng = np.random.default_rng(cfg.map.seed + 55)  # parked-car models are part of the city
@@ -167,6 +169,7 @@ class TrafficSim:
         self.static_blocks: dict[int, list[tuple[float, float]]] = {
             k: list(v) for k, v in net.fixed_blocks.items()}  # lane -> closed spans (works, ramps)  # fmt: skip
         self.closed_dedges: set[int] = set()
+        self.flood.clear()
         self.router.set_costs(self.router.free_time.copy())
         self.speed_ema = self.router.speed_limit.copy()
         self.count_on = np.zeros(len(self.router.ids))
@@ -583,6 +586,37 @@ class TrafficSim:
                 best = lo - s
         return best
 
+    def static_block_ahead(self, lane_id: int, s: float) -> float:
+        """Distance to the nearest closed span ahead on a lane (works, fountains, deep water); 0 inside one."""
+        best = math.inf
+        for lo, hi in self.static_blocks.get(lane_id, ()):
+            if hi > s:
+                best = min(best, max(lo - s, 0.0))
+        return best
+
+    def lane_advice(self, v: Vehicle, lane_id: int, s: float, blocks: bool = True) -> float:
+        """IDM acceleration ``v`` would get at ``s`` on ``lane_id`` (no state is changed).
+
+        Used by the ego's autopilot while it changes lanes: the advice for the lane it is moving
+        into (the car ahead there, closures, water), not for the closed lane it is leaving.
+        """
+        lane = self.net.lanes[lane_id]
+        gap, dv = math.inf, 0.0
+        for o in self.lane_veh[lane_id]:
+            if o is not v and o.s > s - 0.5 and o.s - o.length - s < gap:
+                gap, dv = o.s - o.length - s, v.v - o.v
+        if blocks:
+            g = self._blocks_ahead(lane_id, s)
+            if g < gap:
+                gap, dv = g, v.v
+        rem = lane.length - s - 0.5
+        if rem < gap and not v.granted:
+            gap, dv = rem, v.v  # the stop line, unless the junction already let us through
+        limit = lane.speed_limit
+        if lane_id in self.flood.puddles:
+            limit = min(limit, self.flood.limit(lane_id, s))
+        return self._idm(v, limit, gap, dv)
+
     def _exit_room(self, lane_id: int) -> float:
         lst = self.lane_veh[lane_id]
         room = self.net.lanes[lane_id].length if not lst else lst[-1].s - lst[-1].length
@@ -686,6 +720,8 @@ class TrafficSim:
                 g = self._blocks_ahead(lane.id, v.s)
                 if g < gap:
                     gap, dv = g, v.v
+            if lane.id in self.flood.puddles:
+                limit = min(limit, self.flood.limit(lane.id, v.s))
         else:
             c = net.connectors[v.elem]
             limit = c.speed_limit

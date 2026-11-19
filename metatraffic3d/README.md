@@ -11,7 +11,7 @@ the design, the environment APIs, the reward and the measurements; this file map
 | `zoning.py`, `heights.py` | districts from smooth fields; building types and heights |
 | `terrain.py` | seeded height field, water and embankments |
 | `meshes.py`, `world.py` | geometry helpers and city assembly (`build_world`) |
-| `traffic/` | microsimulation: `sim.py` (IDM, intersection manager, lane changes, parking), `router.py`, `control.py` (lights, stops), `vehicles.py`, `pedestrians.py`, `events.py` (incidents), `demand.py` |
+| `traffic/` | microsimulation: `sim.py` (IDM, intersection manager, lane changes, parking), `router.py`, `control.py` (lights, stops), `vehicles.py`, `pedestrians.py`, `events.py` (incidents), `flood.py` (standing water, manhole fountains), `demand.py` |
 | `driving/env.py` | `DrivingEnv` (Gymnasium API): ego car, cameras, reward, termination |
 | `driving/ego.py` | projects the ego car onto the lane network and logs infractions |
 | `driving/cameras.py` | the 8-camera rig |

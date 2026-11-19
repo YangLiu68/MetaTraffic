@@ -74,7 +74,7 @@ reproducible from seeds, which makes held-out evaluation on unseen cities a one-
 | **Lane-level road network** | 8-lane arterials with medians, turn bays and dual left-turn lanes; 4-lane side streets with kerb parking; ~3,000 driving lanes, ~7,600 junction turn paths with conflict sets and ~26,000 parking spots per city. |
 | **Junction control** | Fixed-time traffic lights (with yellow and all-red), two-way and all-way stops, signal outages. |
 | **Microsimulation** | IDM car-following, an intersection manager, discretionary and mandatory lane changes, kerb parking, congestion-aware routing, 14 vehicle types, pedestrians who cross on zebras and sometimes jaywalk. |
-| **Incidents and weather** | Construction zones and closures, breakdowns, crashes, emergency vehicles, red-light runners, aggressive cut-ins, double parking; clear, overcast, dusk, night, rain (lower road friction) and fog. |
+| **Incidents and weather** | Construction zones and closures, breakdowns, crashes, emergency vehicles, red-light runners, aggressive cut-ins, double parking; clear, overcast, dusk, night, rain (lower road friction) and fog; in rain, flooded streets with deep lanes and manhole fountains. |
 | **Physical ego car** | MuJoCo multibody car with an engine torque curve, 5-speed gearbox and reverse, brakes, rate-limited Ackermann steering and four tyre contacts; it climbs and descends real terrain. |
 | **Sensors** | A Tesla-style rig of 8 cameras (main, wide, narrow, two pillars, two repeaters, rear); any subset at any resolution. |
 | **Rule monitor** | Collisions, red lights, stop signs, wrong way, off-road, speeding and route deviation, logged as timestamped events and used in the reward and the evaluation metrics. |
@@ -301,6 +301,13 @@ physics.
   on a siren run (others pull aside; priority at junctions), signal outages (the junction
   becomes an all-way stop), hard braking, red-light runners, aggressive cut-ins and delivery
   double-parking.
+* **Floods** (rain only, `traffic/flood.py`): storm drains back up on multi-lane streets, low
+  ones first. Water stands over 28-60 m of every lane, deeper at the kerb than at the crown
+  (sometimes the other way round), and 1-3 lifted manholes throw up pulsing fountains. Lanes
+  deeper than 25 cm and the lane around each fountain are closed to traffic, everyone slows to
+  wading speed (15 km/h) before the water, and at least one lane is always shallow and free of
+  fountains. Floods draw from their own random stream, so episodes without rain keep exactly the
+  incidents they had before floods existed.
 * **Weather and lighting**: clear, overcast, dusk, night (dim, street-lit), rain (road friction
   0.65) and fog; drivers keep longer gaps and slow down in bad conditions.
 
@@ -321,6 +328,7 @@ physics.
 | Steering | Ackermann geometry, rate-limited |
 | Measured | 0-100 km/h in 10.7 s, 50-0 km/h in 10.6 m, slows on a 12% grade |
 | Timing | control at 10 Hz (`dt = 0.1 s`), physics at 500 Hz (50 substeps) |
+| Grip | tyre friction follows the weather (rain 0.65, fog 0.85, night 0.95); the tyres have contact priority over the ground |
 
 ### Observation
 
@@ -363,11 +371,16 @@ the car on slopes and modulate the brake itself.
 | Stop sign (no full stop) | -5 |
 | Wrong way / route deviation | -0.5 each |
 | Off-road / speeding | -0.3 / -0.05 per event |
+| Manhole fountain | -10 per contact |
+| Deep water (25 cm or more) | -3 per entry; -20 and the episode ends if the engine drowns (35 cm or more) |
+| Wading speed | above 18 km/h in standing water: -0.02 per step and m/s over 15 km/h |
+| Blocking | -1 per 5 s stopped without a reason (see below) |
 | Arrival | +10 |
 
 Each rule penalty is set above the time that breaking the rule saves (a full stop at a stop
-sign delays about 3 reward units of progress, waiting out a red light up to about 9 at
-`gamma = 0.99`), so ignoring the rules never pays.
+sign delays about 3 reward units of progress, waiting out a red light up to about 9, creeping
+through a flood instead of racing up to about 3 at `gamma = 0.99`; going around a fountain costs
+nothing), so ignoring the rules never pays.
 
 ### Episode structure
 
@@ -376,7 +389,7 @@ sign delays about 3 reward units of progress, waiting out a red light up to abou
 | Start | a random driving lane, with a gap check against parked and moving traffic |
 | Goal | a random kerb point 500-1,400 m away (configurable `route_m`), reached via the planned route |
 | Randomised per episode | route, traffic and pedestrian state (20 s warm-up), incidents, weather (clear 40%, overcast 15%, night 13%, dusk 12%, rain 12%, fog 8%) |
-| Terminated | arrival; collision with a vehicle, pedestrian or parked car; 2 s off the road |
+| Terminated | arrival; collision with a vehicle, pedestrian or parked car; 2 s off the road; drowned engine (`flooded`) |
 | Truncated | 60 s without moving; time limit (default 240 s) |
 
 ### Rule monitor
@@ -393,10 +406,56 @@ logs infractions as `{"kind", "t", ...}` events in `info["privileged"]["infracti
 | `off_road` | leaving the paved area, or more than 3 m from any lane |
 | `speeding` | more than 15% (+1 m/s) over the lane's speed limit |
 | `route_deviation` | ending up on a different road segment than the planned route |
+| `geyser` | the car's footprint within 1.5 m of a manhole fountain (once per contact) |
+| `deep_water` | driving into water 25 cm deep or more |
+| `water_speed` | more than 18 km/h in standing water |
+| `blocking` | stopped for more than 5 s with nothing in the way: in a flood with no car within 12 m ahead, or anywhere the traffic model would already be driving on (a green light, a granted turn, a free lane) |
 
 `info["privileged"]` also carries the autopilot's action for the current state, the remaining
-route length, the pose, speed, weather and time: useful for imitation labels, reward shaping
-or debugging, and never part of the observation.
+route length, the pose, speed, weather and time, the water depth under the car, the seconds
+spent blocking and the delay caused to cars queued behind it: useful for imitation labels,
+reward shaping or debugging, and never part of the observation.
+
+### Floods and manhole fountains
+
+In November 2026 a cloudburst flooded Oak Street in San Francisco; manholes turned into
+fountains, and a robotaxi stopped in the shallowest of the flooded lanes, the one everyone else
+needed, while traffic squeezed around it through deeper water. MetaTraffic turns that into a
+scenario an agent can learn from cameras alone:
+
+* **What the agent sees**: brown standing water over the lanes (darker and muddier where it is
+  deeper), white pulsing fountains with foam and a lifted cover, and the other cars slowing down
+  and changing lanes around them.
+* **What happens to the car**: water drags on the tyres and, above the 15 cm ground clearance,
+  on the body (`F = 1/2 rho Cd A v^2` on the wetted frontal area); above 29 km/h in water the
+  tyres aquaplane (grip falls to as little as 30%); a fountain lifts the car with the jet's
+  momentum flux and shoves it sideways; water at the air intake (35 cm) kills the engine.
+* **How a fountain is modelled** (`Geyser` in `traffic/flood.py`): the surcharged sewer holds a
+  pressure head `H` (0.8-2.6 m) above the street, so water leaves the manhole at
+  `v0 = sqrt(2 g H)` and rises about `H`. The head breathes every 2.5-4.5 s and jumps when air
+  trapped in the pipe escapes (seeded surges), so a fountain is 30-160% of its nominal height
+  from moment to moment. The force on a car over the manhole is `rho A v0^2 = 2 rho g A H`
+  (about 6 kN for a 1.5 m jet, half the car's weight). Everything is a pure function of time,
+  so replays and evaluation routes see exactly the same water.
+* **How a fountain is drawn** (MuJoCo, `backends/mujoco/runtime.py`): a dense jet core to 80% of
+  the current height breaking into a crown, a water mound over the manhole, a faint mist shell,
+  churned foam and two ripple rings running outward over the flood, the lifted manhole lid
+  rocking beside the hole, and 40 ballistic water blobs per fountain: each blob slot relaunches
+  every flight time at the exit speed of its launch moment with a hashed steep elevation and
+  azimuth, follows `z = vz t - g t^2 / 2`, grows as it breaks up and fades out. Blobs are drawn
+  for fountains within 80 m of the car. Measured on the test city: animating 4 fountains and 160
+  water pieces takes 0.4 ms per step, and drawing the blobs adds under 1 ms to a 160x96 camera
+  image (12.5 vs 11.7 ms).
+* **What is rewarded**: going around fountains and through the shallowest lane at wading speed,
+  and not stopping where others need to pass (`blocking`, above).
+* **Teacher**: the autopilot weighs every lane of the street for closures (works, fountains,
+  deep water) and water depth over the next 75 m, changes one lane at a time toward the best,
+  takes its speed from the lane it is moving into while changing, and keeps rolling at wading
+  speed. The same logic lets it drive around road works instead of waiting behind them.
+* **Using it**: `DrivingEnv(..., flood_share=0.3)` makes 30% of episodes rainy with a flood on
+  the route (the episode starts on a street that floods, ahead of the car);
+  `reset(options={"flood": True})` forces one; `collect --flood-share`, `rl --flood-share`,
+  `evaluate --scenario flood` and `drive-demo --flood` expose the same switch.
 
 ### Autopilot, data collection and evaluation
 
@@ -414,7 +473,8 @@ or debugging, and never part of the observation.
   completion (1 - remaining / initial route length), distance, speed, and every infraction per
   kilometre. Reference on the standard protocol (cities 6 and 2, 5 routes each of 300-800 m,
   150 s limit): the privileged autopilot completes 70% of the route on average with zero
-  collisions.
+  collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
+  deep-water entries, drowned engines, seconds spent blocking and the delay caused to others.
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
   `--policy` it replays any evaluation route with an agent checkpoint instead of the autopilot.
 
@@ -518,9 +578,9 @@ parallel.
 python -m metatraffic3d build      --seed N [--terrain flat|rolling|hilly|steep] [--png map.png]
 python -m metatraffic3d mjcf       --seed N --out DIR                 # MuJoCo scene (open with mujoco.viewer)
 python -m metatraffic3d usd        --seed N --out city.usd            # Isaac Sim stage
-python -m metatraffic3d drive-demo --seed N --weather W --seconds S --out demo.mp4 [--policy CKPT --episode E]
-python -m metatraffic3d collect    --seeds 4 7 9 --episodes 10 --noise 0.3 --out data/demos
-python -m metatraffic3d evaluate   --drivers expert [CKPT ...] --seeds 6 2 --episodes 5
+python -m metatraffic3d drive-demo --seed N --weather W --seconds S --out demo.mp4 [--policy CKPT --episode E] [--flood]
+python -m metatraffic3d collect    --seeds 4 7 9 --episodes 10 --noise 0.3 --out data/demos [--flood-share 0.3]
+python -m metatraffic3d evaluate   --drivers expert [CKPT ...] --seeds 6 2 --episodes 5 [--scenario flood]
 python -m metatraffic3d eval-taxi                                     # taxi baselines on held-out demand seeds
 python -m metatraffic3d assets fetch | credits                        # Poly Pizza models
 python -m mapgen --seed 7 -o map.svg --png map.png                    # 2D road map only
@@ -577,6 +637,8 @@ experiments can share cities.
 
 * **Rendering realism.** MuJoCo renders with simple lighting and flat colours; sim-to-real
   transfer would need domain randomisation or the Isaac Sim (RTX) backend.
+* **Floods in Isaac Sim.** Water and fountains are drawn in MuJoCo only; the Isaac runner keeps
+  floods off so no invisible lanes close.
 * **Isaac Sim runtime.** The USD export is tested; the Isaac runner script has not been run
   on an NVIDIA machine yet.
 * **Traffic model.** The microsimulation is lane-based: vehicles do not overtake through the

@@ -3,7 +3,7 @@
     python -m metatraffic3d build      --seed 4 [--terrain hilly] [--png map.png]
     python -m metatraffic3d mjcf       --seed 4 --out scenes/seed4        # open with: python -m mujoco.viewer --mjcf scenes/seed4/scene.xml
     python -m metatraffic3d usd        --seed 4 --out city.usd            # for Isaac Sim
-    python -m metatraffic3d drive-demo --seed 4 --weather clear --seconds 60 --out demo.mp4
+    python -m metatraffic3d drive-demo --seed 4 --weather clear --seconds 60 --out demo.mp4 [--flood]
     python -m metatraffic3d collect | train-bc | evaluate | rl ...     # end-to-end driving pipeline
     python -m metatraffic3d train-taxi | eval-taxi ...                 # multi-agent taxi fleet
     python -m metatraffic3d assets fetch | credits                     # Poly Pizza models
@@ -90,6 +90,7 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--episode", type=int, default=1)
     ap.add_argument("--policy", default=None, help="drive-demo: record an agent checkpoint instead of the autopilot, on evaluation route --episode")
+    ap.add_argument("--flood", action="store_true", help="drive-demo: rain and a flooded street with manhole fountains on the route")
     a = ap.parse_args(rest)
     from .assets import AssetLibrary
     from .world import build_world
@@ -120,10 +121,10 @@ def main(argv=None) -> int:
 
         if a.policy:
             record_policy(a.out or f"policy_seed{a.seed}_ep{a.episode}.mp4", a.policy, seed=a.seed,
-                          episode=a.episode, seconds=a.seconds)
+                          episode=a.episode, seconds=a.seconds, flood=a.flood)
             return 0
         record(a.out or f"demo_seed{a.seed}.mp4", seed=a.seed, weather=a.weather, seconds=a.seconds,
-               episode_seed=a.episode, terrain=a.terrain)  # fmt: skip
+               episode_seed=a.episode, terrain=a.terrain, flood=a.flood)  # fmt: skip
     else:
         print(f"unknown command {cmd!r}\n{__doc__}")
         return 2

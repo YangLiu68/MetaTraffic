@@ -6,6 +6,9 @@
 * Pools of mocap bodies stand in for background vehicles (one pool per vehicle type),
   pedestrians, passengers and construction props; unused ones wait under the ground.
 * Every kerb spot has a parked-car geom that is shown or hidden at run time.
+* Floods: a pool of thin translucent water slabs (one per lane piece, coloured by depth) and a
+  pool of manhole fountains: foam, two ripple rings, the water mound, a jet core and crown, a
+  mist shell, the lifted lid and 40 ballistic water blobs, all moved and resized at run time.
 * The ego car is a physical car (see ``vehicle.py``) carrying the camera rig and headlights.
 
 Collision bits: ground 1/1, ego tyres 1/1 (ground only), ego body 2/2, traffic, people and
@@ -31,6 +34,9 @@ PROP_POOLS = {"traffic_cone": 260, "barrier": 60, "road_work_sign": 12, "excavat
 PARKED_POOL = {"sedan": 60, "suv": 36, "hatchback": 26, "van": 12, "pickup": 10}
 PED_POOL = 120  # pedestrians drawn (the nearest ones)
 LIT_LAMPS = 160  # lit traffic-light lamps drawn (the nearest signal heads)
+WATER_POOL = 200  # standing-water slabs drawn (the nearest lane pieces)
+GEYSER_POOL = 12  # manhole fountains drawn (the nearest ones)
+SPRAY_BLOBS = 40  # ballistic water blobs per fountain (see traffic/flood.py)
 LAMP_COLORS = {"red": (1.0, 0.12, 0.08), "yellow": (1.0, 0.72, 0.05), "green": (0.15, 1.0, 0.35)}
 
 
@@ -46,6 +52,7 @@ class VehicleSlots:
     ego: bool = False
     ego_cameras: str = ""
     spot_types: list[str] = field(default_factory=list)
+    flood: bool = False  # water slabs and manhole fountains
 
 
 def _fmt(a) -> str:
@@ -201,6 +208,31 @@ def build_mjcf(world: World, out_dir: str, assets: AssetLibrary | None = None,
             for i in range(n):
                 body_xml.append(mocap(f"prop_{asset}_{i}", asset, (0.4, 0.4, 0.7) if asset == "traffic_cone" else (0.5, 1.8, 1.0)))
 
+    # ---- floods: water slabs and manhole fountains (sizes and colours are set at run time)
+    if slots.flood:
+        for i in range(WATER_POOL):
+            body_xml.append(f'<body name="water{i}" mocap="true" pos="{cx:.1f} {cy:.1f} -60"><geom name="water{i}" type="box" '
+                            f'size="3 1.7 0.02" material="water" rgba="0.36 0.30 0.21 0.7" contype="0" conaffinity="0" '
+                            f'group="{G_PROPS}"/></body>')  # fmt: skip
+        for i in range(GEYSER_POOL):
+            n = f"geyser{i}"
+            geom = lambda name, kind, size, pos, rgba, n=n: (  # noqa: E731
+                f'<geom name="{n}_{name}" type="{kind}" size="{size}" pos="{pos}" material="foam" rgba="{rgba}" '
+                f'contype="0" conaffinity="0" group="{G_PROPS}"/>')  # fmt: skip
+            parts = [
+                geom("foam", "cylinder", "1.4 0.012", "0 0 0.105", "0.80 0.77 0.70 0.85"),  # churned water around it
+                geom("ripple0", "ellipsoid", "1 1 0.008", "0 0 0.108", "0.66 0.61 0.52 0.3"),  # rings running outward
+                geom("ripple1", "ellipsoid", "1 1 0.008", "0 0 0.108", "0.66 0.61 0.52 0.3"),
+                geom("dome", "ellipsoid", "0.8 0.8 0.4", "0 0 0.1", "0.84 0.82 0.76 0.9"),  # the mound over the manhole
+                geom("jet", "cylinder", "0.3 0.6", "0 0 0.7", "0.88 0.89 0.88 0.85"),  # dense core
+                geom("crown", "ellipsoid", "0.5 0.5 0.3", "0 0 1.3", "0.95 0.95 0.94 0.7"),  # where the core breaks up
+                geom("mist", "ellipsoid", "1.4 1.4 0.9", "0 0 0.8", "0.90 0.91 0.92 0.1"),  # fine spray around it
+                f'<geom name="{n}_cover" type="cylinder" size="0.32 0.025" pos="0.95 0.3 0.16" euler="0.4 0.15 0" '
+                f'rgba="0.12 0.12 0.13 1" contype="0" conaffinity="0" group="{G_PROPS}"/>',  # the lifted lid
+            ]
+            parts += [geom(f"p{j}", "sphere", "0.1", "0 0 -1", "0.86 0.87 0.86 0.9") for j in range(SPRAY_BLOBS)]
+            body_xml.append(f'<body name="{n}" mocap="true" pos="{cx:.1f} {cy:.1f} -60">{"".join(parts)}</body>')
+
     # ---- ego car
     actuators = ""
     if slots.ego:
@@ -233,6 +265,7 @@ def build_mjcf(world: World, out_dir: str, assets: AssetLibrary | None = None,
     <material name="palette" texture="palette" specular="0.15" shininess="0.3"/>
     <material name="bar_red" rgba="0.9 0.05 0.05 1" emission="1"/><material name="bar_blue" rgba="0.1 0.2 1 1" emission="1"/>
     <material name="bar_dark" rgba="0.15 0.15 0.18 1"/>
+    <material name="water" specular="0.9" shininess="1" reflectance="0"/><material name="foam" specular="0.3" shininess="0.5"/>
     {lamp_mats}
     {chr(10).join("    " + a for a in asset_xml).strip()}
   </asset>

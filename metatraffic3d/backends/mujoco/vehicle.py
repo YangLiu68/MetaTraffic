@@ -10,6 +10,11 @@ Physics: free chassis (1300 kg) on four wheels with tyre contacts (friction set 
 weather), steerable front knuckles, rear-wheel drive. Engine torque follows a torque curve
 of engine speed, which follows the driven wheels through the gear and final drive ratios;
 below idle the clutch slips. Gravity, slopes and friction come from MuJoCo.
+
+Standing water (``water_depth``) drags on the tyres and, once deeper than the ground
+clearance, on the body; ``engine_dead`` (water in the air intake) cuts the drive torque; ``push``
+is an external force on the chassis (a manhole fountain). The tyres have contact priority, so
+``set_friction`` sets the road grip whatever the ground geom says.
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ BRAKE_TORQUE = 2600.0  # N m per wheel at full brake
 STEER_MAX = 0.6
 STEER_RATE = 0.9  # rad/s
 SHIFT_TIME = 0.35
+GROUND_CLEARANCE = 0.15  # m: deeper water pushes on the body, not just the tyres
+WATER_CD = 0.5  # drag coefficient of the wetted frontal area
 FRICTION = {"clear": 1.0, "overcast": 1.0, "dusk": 1.0, "night": 0.95, "rain": 0.65, "fog": 0.85, "snow": 0.35}
 
 
@@ -54,7 +61,7 @@ def ego_xml(prefix: str = "ego", parts_xml: str = "", cameras_xml: str = "", lig
         wheel = (f'<body name="{prefix}_{name}" pos="{0 if steer else x} {0 if steer else y} {0 if steer else WHEEL_R}">'
                  f'<joint name="{prefix}_{name}_spin" type="hinge" axis="0 1 0" damping="0.05" armature="0.6"/>'
                  f'<geom name="{prefix}_{name}_tyre" type="cylinder" size="{WHEEL_R} 0.11" euler="1.5708 0 0" mass="20" '
-                 f'rgba="0.08 0.08 0.09 1" friction="1.0 0.01 0.0005" condim="6" contype="1" conaffinity="1" group="2" '
+                 f'rgba="0.08 0.08 0.09 1" friction="1.0 0.01 0.0005" condim="6" priority="1" contype="1" conaffinity="1" group="2" '
                  f'solref="0.004 1" solimp="0.95 0.99 0.001"/></body>')  # fmt: skip
         if steer:
             wheels.append(f'<body name="{prefix}_{name}_knuckle" pos="{x} {y} {WHEEL_R}">'
@@ -120,6 +127,11 @@ class EgoCar:
         self.throttle = 0.0
         self.brake = 0.0
         self.steer_angle = 0.0
+        self.water_depth = 0.0
+        self.engine_dead = False
+        self.push = np.zeros(6)  # external force and torque on the chassis (world frame)
+        if hasattr(self, "d"):
+            self.d.xfrc_applied[self.body] = 0.0
 
     def place(self, x: float, y: float, z: float, yaw: float, speed: float = 0.0, pitch: float = 0.0,
               roll: float = 0.0) -> None:  # fmt: skip
@@ -183,7 +195,7 @@ class EgoCar:
         rpm = abs(w_drive * ratio * FINAL_DRIVE) * 60 / (2 * math.pi)
         self.rpm = max(rpm, IDLE_RPM)
         drive = 0.0
-        if ratio != 0.0:
+        if ratio != 0.0 and not self.engine_dead:
             t_engine = self.throttle * engine_torque(rpm)
             t_engine -= (1 - self.throttle) * 25.0 * min(rpm / 3000.0, 1.0)  # engine braking
             drive = t_engine * ratio * FINAL_DRIVE * 0.9
@@ -191,6 +203,18 @@ class EgoCar:
             brake = -self.brake * BRAKE_TORQUE * math.tanh(omega[w] / 0.5)
             torque = brake + (drive / 2 if w in ("rl", "rr") else 0.0)
             d.ctrl[self.torque_act[w]] = torque
+        # standing water and external pushes
+        f = self.push.copy()
+        if self.water_depth > 0.0:
+            dof = self.root_dof
+            vx, vy = d.qvel[dof], d.qvel[dof + 1]
+            sp = math.hypot(vx, vy)
+            h = min(self.water_depth, 0.6)
+            area = 4 * 0.2 * h + 2 * TRACK * max(h - GROUND_CLEARANCE, 0.0)  # tyres, then the body
+            k = 0.5 * 1000.0 * WATER_CD * area * sp
+            f[0] -= k * vx
+            f[1] -= k * vy
+        d.xfrc_applied[self.body] = f
 
     # ---------------------------------------------------------------- state
     def state(self, dt: float = 0.05) -> EgoState:
