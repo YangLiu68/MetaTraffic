@@ -500,7 +500,8 @@ scenario an agent can learn from cameras alone:
   collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
   deep-water entries, drowned engines, seconds spent blocking and the delay caused to others;
   on it the autopilot completes 78% of the route (3 of 10 routes to the end) with no fountain
-  hit, no deep-water entry, no wading-speed violation and under 1 s of blocking per route.
+  hit, no deep-water entry, no wading-speed violation and under 1 s of blocking per route
+  (measured at commit a65c5b5, before traction control and the gentler lane changes).
   `--scenario rain` makes every route rainy without forcing a flood onto it, to separate what
   the rain costs from what the water costs.
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
