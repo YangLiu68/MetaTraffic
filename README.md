@@ -337,6 +337,7 @@ physics.
 | Measured | 0-100 km/h in 10.7 s, 50-0 km/h in 10.6 m, slows on a 12% grade |
 | Timing | control at 10 Hz (`dt = 0.1 s`), physics at 500 Hz (50 substeps) |
 | Grip | road friction follows the weather (rain 0.65, fog 0.85, night 0.95), set on the tyres and the road together |
+| Traction control | a driven wheel spinning more than 0.5 m/s faster than the ground is braked, so the drive reaches the wheel with grip (the rigid car rests on three wheels where hilly ground twists; without it, a wet hill start could spin the unloaded wheel to the rev limiter and roll back) |
 
 ### Observation
 

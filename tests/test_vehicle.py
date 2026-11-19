@@ -111,3 +111,44 @@ def test_water_above_the_underbody_unloads_the_tyres_and_a_car_floats_without_fl
     assert 0.3 * weight < wet < 0.6 * weight  # a foot of water takes about half the weight off
     afloat, z, _ = _tyre_load(0.6)
     assert afloat < 0.05 * weight and 0.1 < z - z_dry < 0.3  # lifted to where buoyancy = weight, no further
+
+
+def _hill_start(twist: float, traction_control: bool = True, seconds: float = 6.0):
+    """Pull away at a third of the throttle up a wet 7% hill whose surface twists (z = twist * x * y)."""
+    n, half = 81, 20.0
+    xs = np.linspace(-half, half, n)
+    gx, gy = np.meshgrid(xs, xs)  # rows run along y
+    z = 0.07 * (gx + half) + twist * gx * gy
+    z -= z.min()
+    top = z.max() + 1e-3
+    elevation = " ".join(f"{v / top:.5f}" for v in z.ravel())
+    xml = (f'<mujoco><compiler angle="radian"/><option timestep="0.002" integrator="implicitfast"/>'
+           f'<asset><hfield name="hill" nrow="{n}" ncol="{n}" size="{half} {half} {top:.3f} 1" elevation="{elevation}"/></asset>'
+           f'<worldbody><geom type="hfield" hfield="hill" contype="1" conaffinity="1"/>{ego_xml()}</worldbody>'
+           f'<actuator>{ego_actuators()}</actuator></mujoco>')  # fmt: skip
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    car = EgoCar(m, d)
+    car.place(0, 0, float(z[n // 2, n // 2]) + 0.05, 0.0, 0.0, pitch=-math.atan(0.07))
+    car.set_friction(0.65, road=[0])
+    if not traction_control:
+        car._traction_control = lambda omega, drive: {}
+    car.act(0.0, 0.0, 1.0, "1")
+    for _ in range(1000):  # settle with the brakes on
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    car.act(0.0, 0.3, 0.0, "1")
+    for _ in range(int(seconds / 0.002)):
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    return car.state(0.05)
+
+
+def test_traction_control_pulls_away_up_a_wet_twisted_hill():
+    # the rigid car rests on three wheels where the ground twists; without traction control the
+    # unloaded rear wheel spins the engine to the limiter and the car rolls back down the hill
+    assert _hill_start(0.0).speed > 3.0
+    spun = _hill_start(0.01, traction_control=False)
+    assert spun.speed < 0.0 and spun.rpm > 4000
+    held = _hill_start(0.01)
+    assert held.speed > 0.2 and held.rpm < 2000

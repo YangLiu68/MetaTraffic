@@ -37,6 +37,8 @@ PEAK_TORQUE = 330.0  # N m
 BRAKE_TORQUE = 2600.0  # N m per wheel at full brake
 STEER_MAX = 0.6
 STEER_RATE = 0.9  # rad/s
+TC_SLIP = 0.5  # m/s: a driven wheel turning this much faster than the ground under it is spinning
+TC_GAIN = 400.0  # N m of traction-control brake per m/s of spin beyond TC_SLIP
 SHIFT_TIME = 0.35
 GROUND_CLEARANCE = 0.15  # m: deeper water pushes on the body, not just the tyres
 WATER_CD = 0.5  # drag coefficient of the wetted frontal area
@@ -204,9 +206,10 @@ class EgoCar:
             t_engine = self.throttle * engine_torque(rpm)
             t_engine -= (1 - self.throttle) * 25.0 * min(rpm / 3000.0, 1.0)  # engine braking
             drive = t_engine * ratio * FINAL_DRIVE * 0.9
+        tc = self._traction_control(omega, drive) if drive != 0.0 else {}
         for w in ("fl", "fr", "rl", "rr"):
             brake = -self.brake * BRAKE_TORQUE * math.tanh(omega[w] / 0.5)
-            torque = brake + (drive / 2 if w in ("rl", "rr") else 0.0)
+            torque = brake + (drive / 2 - tc.get(w, 0.0) if w in ("rl", "rr") else 0.0)
             d.ctrl[self.torque_act[w]] = torque
         # standing water and external pushes
         f = self.push.copy()
@@ -228,6 +231,26 @@ class EgoCar:
             if sub > 0.0:
                 f[2] += 1000.0 * 9.81 * HULL_FILL * HULL_AREA * sub - 0.5 * 1000.0 * HULL_AREA * abs(vz) * vz
         d.xfrc_applied[self.body] = f
+
+    def _traction_control(self, omega: dict, drive: float) -> dict:
+        """Brake a driven wheel that spins, as the traction control of any modern car does.
+
+        The rear wheels share the drive like an open differential: the car is rigid, so where the
+        ground twists it rests on three wheels, and a rear wheel that has lost its load spins up,
+        takes the engine to the rev limiter and leaves the car stalled (or rolling back) on a wet
+        hill. Braking the spinning wheel lets the drive reach the wheel that has grip."""
+        d, dof = self.d, self.root_dof
+        fx, fy = d.xmat[self.body][0], d.xmat[self.body][3]  # heading (body x axis) in the world
+        v = d.qvel[dof] * fx + d.qvel[dof + 1] * fy
+        yaw_rate = d.qvel[dof + 5]
+        sign = 1.0 if drive > 0 else -1.0
+        out = {}
+        for w, side in (("rl", 1.0), ("rr", -1.0)):
+            ground = v - yaw_rate * side * TRACK / 2  # speed of the ground under the wheel
+            spin = sign * (omega[w] * WHEEL_R - ground) - TC_SLIP
+            if spin > 0.0:
+                out[w] = sign * min(TC_GAIN * spin, abs(drive) / 2)
+        return out
 
     # ---------------------------------------------------------------- state
     def state(self, dt: float = 0.05) -> EgoState:
