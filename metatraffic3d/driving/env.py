@@ -93,6 +93,8 @@ class DrivingEnv:
         self.city = MujocoCity(self.world, out_dir, npc=self.cfg.traffic.num_npc + 10, slots=slots, assets=assets)
         self.model, self.data = self.city.model, self.city.data
         self.car = EgoCar(self.model, self.data)
+        m = self.model  # static geoms the tyres can touch: the ground and the highway deck
+        self._road_geoms = [i for i in range(m.ngeom) if m.geom_bodyid[i] == 0 and (m.geom_contype[i] & 1)]
         self.expert = ExpertDriver(self.tracker)
         w, h = image_size
         self.renderer = mujoco.Renderer(self.model, h, w, max_geom=60000)
@@ -187,7 +189,7 @@ class DrivingEnv:
         roll = math.atan2(zl - zr, 1.6) if lz == 0 else 0.0
         self.car.place(x, y, max(zf, zb, zl, zr) + lz, h, speed=0.0, pitch=pitch, roll=roll)
         self.mu = WEATHERS[weather].friction
-        self.car.set_friction(self.mu)  # the tyres have contact priority: this is the road's grip
+        self.car.set_friction(self.mu, self._road_geoms)  # the weather's grip, on tyres and road alike
         mujoco.mj_forward(self.model, self.data)
         self.car.act(0.0, 0.0, 1.0, "1")
         for _ in range(250):  # settle onto the ground with the brakes on
@@ -335,7 +337,7 @@ class DrivingEnv:
         mu = self.mu
         if self.depth > 0.02 and abs(st.speed) > 8.0:  # aquaplaning: the tyres lose the road
             mu *= float(np.clip(1.0 - (abs(st.speed) - 8.0) / 12.0, 0.3, 1.0))
-        car.set_friction(mu)
+        car.set_friction(mu, self._road_geoms)
         car.push[:] = 0.0
         if not flood.geysers:
             return

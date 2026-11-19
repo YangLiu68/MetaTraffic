@@ -328,7 +328,7 @@ physics.
 | Steering | Ackermann geometry, rate-limited |
 | Measured | 0-100 km/h in 10.7 s, 50-0 km/h in 10.6 m, slows on a 12% grade |
 | Timing | control at 10 Hz (`dt = 0.1 s`), physics at 500 Hz (50 substeps) |
-| Grip | tyre friction follows the weather (rain 0.65, fog 0.85, night 0.95); the tyres have contact priority over the ground |
+| Grip | road friction follows the weather (rain 0.65, fog 0.85, night 0.95), set on the tyres and the road together |
 
 ### Observation
 

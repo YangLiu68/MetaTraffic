@@ -13,8 +13,9 @@ below idle the clutch slips. Gravity, slopes and friction come from MuJoCo.
 
 Standing water (``water_depth``) drags on the tyres and, once deeper than the ground
 clearance, on the body; ``engine_dead`` (water in the air intake) cuts the drive torque; ``push``
-is an external force on the chassis (a manhole fountain). The tyres have contact priority, so
-``set_friction`` sets the road grip whatever the ground geom says.
+is an external force on the chassis (a manhole fountain). MuJoCo takes the larger of two
+friction coefficients in contact, so ``set_friction`` sets the tyres and the road geoms together
+(only the ego touches the road; contact stiffness stays the default mix of the two).
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ def ego_xml(prefix: str = "ego", parts_xml: str = "", cameras_xml: str = "", lig
         wheel = (f'<body name="{prefix}_{name}" pos="{0 if steer else x} {0 if steer else y} {0 if steer else WHEEL_R}">'
                  f'<joint name="{prefix}_{name}_spin" type="hinge" axis="0 1 0" damping="0.05" armature="0.6"/>'
                  f'<geom name="{prefix}_{name}_tyre" type="cylinder" size="{WHEEL_R} 0.11" euler="1.5708 0 0" mass="20" '
-                 f'rgba="0.08 0.08 0.09 1" friction="1.0 0.01 0.0005" condim="6" priority="1" contype="1" conaffinity="1" group="2" '
+                 f'rgba="0.08 0.08 0.09 1" friction="1.0 0.01 0.0005" condim="6" contype="1" conaffinity="1" group="2" '
                  f'solref="0.004 1" solimp="0.95 0.99 0.001"/></body>')  # fmt: skip
         if steer:
             wheels.append(f'<body name="{prefix}_{name}_knuckle" pos="{x} {y} {WHEEL_R}">'
@@ -154,8 +155,9 @@ class EgoCar:
         self.reset_controls()
         self._last_v = speed
 
-    def set_friction(self, mu: float) -> None:
-        for g in self.tyres:
+    def set_friction(self, mu: float, road=()) -> None:
+        """Grip of the tyres on the road: set on the tyres and on the road geoms ``road``."""
+        for g in (*self.tyres, *road):
             self.m.geom_friction[g, 0] = mu
 
     def act(self, steer: float, throttle: float, brake: float, gear: int | str) -> None:
