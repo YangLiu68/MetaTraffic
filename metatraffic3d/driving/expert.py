@@ -11,7 +11,9 @@ Lane choice weighs, for every lane of the street, closures ahead (road works, ma
 deep water), the deepest water ahead and whether the lane allows the planned turn, and changes
 one lane at a time toward the best. While changing lanes it takes its speed from the lane it is
 moving into, so a closed lane ahead makes it go around instead of stopping in front of it, and
-it keeps rolling at wading speed through floods rather than freezing in them.
+it keeps rolling at wading speed through floods rather than freezing in them. When the lane it
+needs has no gap it drops back behind the cars there rather than keeping pace beside them until
+the turn is missed.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ class ExpertDriver:
         self.integral = 0.0
         self.gear = "1"
         self.lc_lane: int | None = None
+        self.lc_blocked: tuple[int, float] | None = None  # (lane, s) it needs but has no gap in
 
     # ---------------------------------------------------------------- lateral
     def _lane_cost(self, v, lane, li: int) -> float:
@@ -65,6 +68,7 @@ class ExpertDriver:
 
     def _target_path(self) -> np.ndarray:
         tr, v, net = self.tr, self.tr.veh, self.tr.net
+        self.lc_blocked = None
         if v.on == LANE:
             lane = net.lanes[v.elem]
             de = net.dedges[lane.dedge]
@@ -79,6 +83,8 @@ class ExpertDriver:
                         self.lc_lane = nxt
                         target = net.lanes[nxt]
                         return target.path.sub(max(s_new - 5, 0), min(s_new + 60, target.length))
+                    if costs[best] < costs[lane.id] - 0.5:  # needed for the turn or to get round a closure
+                        self.lc_blocked = (nxt, s_new)
             self.lc_lane = None
         return tr.path_ahead(80.0)
 
@@ -114,6 +120,13 @@ class ExpertDriver:
                 limit = min(limit, sim.flood.limit(self.lc_lane, s_new, length=v.length))
         cmd, dist = self.tr.command()
         v_ref = float(np.clip(st.speed + a_adv * 0.6, 0.0, limit))
+        if self.lc_blocked is not None:
+            # the lane it needs has no gap: drop back behind the car(s) there instead of keeping
+            # pace beside them until the turn is missed (never below a crawl: no blocking stop)
+            li, s_new = self.lc_blocked
+            beside = [o.v for o in sim.lane_veh[li] if abs(o.s - s_new) < 15.0]
+            if beside:
+                v_ref = min(v_ref, max(min(beside) - 2.0, 2.0))
         if self._fountain_ahead(st):
             v_ref = 0.0
         if cmd in ("left", "right", "uturn") and dist < 25:
