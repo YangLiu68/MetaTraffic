@@ -334,6 +334,7 @@ class DrivingEnv:
         """Water drag, aquaplaning and fountain pushes for the coming physics steps."""
         car, flood = self.car, self.sim.flood
         car.water_depth = self.depth
+        car.ground_z = float(self.world.terrain.height(st.x, st.y))
         mu = self.mu
         if self.depth > 0.02 and abs(st.speed) > 8.0:  # aquaplaning: the tyres lose the road
             mu *= float(np.clip(1.0 - (abs(st.speed) - 8.0) / 12.0, 0.3, 1.0))
@@ -376,20 +377,21 @@ class DrivingEnv:
             cost += WATER_SPEED_COST * (abs(st.speed) - WADE_SPEED)
             tr._flag("water_speed", t, cooldown=2.0)
         # Blocking: stopped although nothing ahead is in the way, either in the flood (the lane
-        # others need) or where the traffic model would already drive on.
-        gap = self._leader_gap()
+        # others need: no car and no closure within 12 m) or where the traffic model would
+        # already drive on. Waiting for a red light, a closure or a gap to merge is not blocking.
         in_flood = bool(flood) and v.on == LANE and (self.depth > 0.02 or flood.depth_ahead(v.elem, v.s, 20.0) > 0.02)
+        clear = in_flood and self._leader_gap() > 12.0 and sim.static_block_ahead(v.elem, v.s) > 12.0
         stopped = abs(st.speed) < 0.3 and not tr.ctrl.arrived
-        if stopped and ((in_flood and gap > 12.0) or v.a > 0.5):
+        if stopped and (clear or v.a > 0.5):
             self.block_time += self.dt
             if self.block_time >= BLOCK_GRACE:
                 self.blocking_s += self.dt
                 tr._flag("blocking", t, cooldown=5.0)
+            if v.on == LANE:  # the delay this costs the cars queued behind
+                queued = sum(1 for o in sim.lane_veh[v.elem] if o is not v and 0 < v.s - o.s < 60.0 and o.v < 0.5)
+                self.induced_delay += queued * self.dt
         else:
             self.block_time = 0.0
-        if stopped and v.on == LANE:  # cars queued behind a stopped ego
-            queued = sum(1 for o in sim.lane_veh[v.elem] if o is not v and 0 < v.s - o.s < 60.0 and o.v < 0.5)
-            self.induced_delay += queued * self.dt
         return cost
 
     def _leader_gap(self) -> float:

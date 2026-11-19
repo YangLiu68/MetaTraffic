@@ -48,7 +48,14 @@ class ExpertDriver:
         tgt = net.lanes[li]
         s = v.s * tgt.length / max(lane.length, 1e-3)
         cost = 0.05 * abs(tgt.index - lane.index)
-        if sim.static_block_ahead(li, s) < LOOK:
+        # closures count over the whole stretch of water ahead, not just LOOK: a fountain can sit
+        # 50 m into a flood, and changing into its lane only to change back is how a car ends up
+        # stopped in the water waiting for a gap
+        look = LOOK
+        for p in sim.flood.puddles.get(li, ()):
+            if p.s1 >= s and p.s0 <= s + LOOK:
+                look = max(look, p.s1 - s + 10.0)
+        if sim.static_block_ahead(li, s) < look:
             cost += 100.0
         cost += 10.0 * sim.flood.depth_ahead(li, s, LOOK)
         if v.next_de is not None and v.next_de not in tgt.out_conns:
@@ -97,13 +104,13 @@ class ExpertDriver:
         limit = lane.speed_limit if lane is not None else net.connectors[v.elem].speed_limit
         a_adv = float(np.clip(v.a, -8.0, 2.5))
         if lane is not None:
-            limit = min(limit, sim.flood.limit(lane.id, v.s))
+            limit = min(limit, sim.flood.limit(lane.id, v.s, length=v.length))
             if self.lc_lane is not None:  # changing lanes: go by the lane we move into (and the car ahead)
                 s_new = v.s * net.lanes[self.lc_lane].length / max(lane.length, 1e-3)
                 a_new = sim.lane_advice(v, self.lc_lane, s_new)
                 a_cur = sim.lane_advice(v, lane.id, v.s, blocks=False)
                 a_adv = float(np.clip(min(a_new, a_cur), -8.0, 2.5))
-                limit = min(limit, sim.flood.limit(self.lc_lane, s_new))
+                limit = min(limit, sim.flood.limit(self.lc_lane, s_new, length=v.length))
         cmd, dist = self.tr.command()
         v_ref = float(np.clip(st.speed + a_adv * 0.6, 0.0, limit))
         if self._fountain_ahead(st):

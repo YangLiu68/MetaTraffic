@@ -40,6 +40,8 @@ STEER_RATE = 0.9  # rad/s
 SHIFT_TIME = 0.35
 GROUND_CLEARANCE = 0.15  # m: deeper water pushes on the body, not just the tyres
 WATER_CD = 0.5  # drag coefficient of the wetted frontal area
+HULL_FILL = 0.65  # share of the body below the waterline that displaces water (cars are not watertight)
+HULL_AREA = 4.4 * 1.76  # m^2: footprint of the body (the chassis box)
 FRICTION = {"clear": 1.0, "overcast": 1.0, "dusk": 1.0, "night": 0.95, "rain": 0.65, "fog": 0.85, "snow": 0.35}
 
 
@@ -129,6 +131,7 @@ class EgoCar:
         self.brake = 0.0
         self.steer_angle = 0.0
         self.water_depth = 0.0
+        self.ground_z = 0.0  # ground height under the car (the water stands on it)
         self.engine_dead = False
         self.push = np.zeros(6)  # external force and torque on the chassis (world frame)
         if hasattr(self, "d"):
@@ -216,6 +219,14 @@ class EgoCar:
             k = 0.5 * 1000.0 * WATER_CD * area * sp
             f[0] -= k * vx
             f[1] -= k * vy
+            # buoyancy: water above the underbody lifts the car and unloads the tyres (a foot of
+            # water takes ~55 % of the weight off them; at ~0.4 m it floats). The body origin rests
+            # on the ground, so the underbody is GROUND_CLEARANCE above it: a lifted car displaces
+            # less and settles where buoyancy equals weight; the water damps its heave.
+            vz = d.qvel[dof + 2]
+            sub = float(np.clip(self.ground_z + self.water_depth - d.qpos[self.root_qpos + 2] - GROUND_CLEARANCE, 0.0, 0.6))
+            if sub > 0.0:
+                f[2] += 1000.0 * 9.81 * HULL_FILL * HULL_AREA * sub - 0.5 * 1000.0 * HULL_AREA * abs(vz) * vz
         d.xfrc_applied[self.body] = f
 
     # ---------------------------------------------------------------- state

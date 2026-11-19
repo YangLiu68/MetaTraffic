@@ -17,16 +17,20 @@ The incident manager (``events.py``) creates and removes floods; the traffic sim
 cars out of deep lanes and fountains with lane closures, and slows them in the water.
 
 How a manhole fountain is modelled. A surcharged storm sewer holds water at a pressure head
-``H`` above the street; through the open manhole it leaves at ``v0 = sqrt(2 g H)`` (Torricelli)
-and rises to about ``H``. The head is not steady: it breathes with the inflow and jumps when air
-trapped in the pipe escapes, so ``Geyser.jet(t)`` is a slow two-tone oscillation plus seeded
-surges. Everything is a pure function of time, so a replay draws the same water:
+``H`` above the street; through the lifted cover it leaves at ``v0 = sqrt(2 g H)`` (Torricelli)
+and rises to about ``H``. In a city cloudburst ``H`` is small: the Oak Street fountains boil
+0.3-1 m out of the water as a wide churning mound of foam, not a tall jet. The head is not
+steady: it breathes with the inflow and jumps when air trapped in the pipe escapes, so
+``Geyser.jet(t)`` is a slow two-tone oscillation plus seeded surges. Everything is a pure
+function of time, so a replay draws the same water:
 
-* ``spray(t)``: ballistic water blobs. Each of ``n`` slots relaunches every flight time with a
-  hashed elevation (70-89 degrees) and azimuth at the exit speed of its launch moment, follows
-  ``z = vz t - g t^2 / 2`` outward, grows as it breaks up and fades out; nothing is stored.
+* ``spray(t)``: ballistic water thrown out of the boil. Each of ``n`` slots relaunches every
+  flight time with a hashed elevation (62-88 degrees) and azimuth at the exit speed of its launch
+  moment, follows ``z = vz t - g t^2 / 2``, grows as it breaks up and fades out; nothing is stored.
+* ``churn(t)``: foam lumps at the surface, born at the boil and carried outward (every other one
+  downstream), bobbing as they go and breaking up.
 * ``thrust(t)``: the momentum flux ``rho A v0^2 = 2 rho g A H`` of the jet core: what a car parked
-  over the manhole is lifted with (about 6 kN for a 1.5 m fountain, half the car's weight).
+  over the manhole is lifted with (about 3 kN for a 0.75 m boil, a fifth of the car's weight).
 """
 
 from __future__ import annotations
@@ -95,14 +99,40 @@ class Geyser:
         tau = tj - cycle * life  # age of the blob in slot j
         u1, u2, u3 = _hash(j, cycle, self.phase), _hash(j + 0.5, cycle, self.phase), _hash(j, cycle + 0.5, self.phase)
         v0 = np.sqrt(2 * G * np.array([self.jet(t - a) for a in tau]))  # exit speed when it left
-        elev = np.radians(70.0 + 19.0 * u1)
+        elev = np.radians(62.0 + 26.0 * u1)
         vz, vh = v0 * np.sin(elev), v0 * np.cos(elev)
         az = 2 * math.pi * u2
         z = vz * tau - 0.5 * G * tau**2
         frac = tau / life
-        radius = (0.05 + 0.035 * self.height) * (1.0 + 1.2 * frac) * (0.7 + 0.6 * u3)
+        radius = (0.035 + 0.03 * self.height) * (1.0 + 1.0 * frac) * (0.7 + 0.6 * u3)
         alpha = np.where(z > 0.0, 0.9 * np.sqrt(np.clip(1.0 - frac, 0.0, 1.0)), 0.0)
         return np.column_stack([vh * np.cos(az) * tau, vh * np.sin(az) * tau, np.maximum(z, 0.0), radius, alpha])
+
+    @property
+    def foam_radius(self) -> float:
+        """Radius (m) of the white water around the boil."""
+        return 0.6 + 0.9 * self.height
+
+    def churn(self, t: float, n: int = 14, life: float = 2.6) -> np.ndarray:
+        """Foam lumps churned up at the surface: ``(n, 6)`` rows of x, y (m, from the manhole, +x =
+        downstream), size (m, long half-axis), heading (rad), bob (m above the surface) and opacity.
+        Each slot is born at the boil, drifts outward (every other one downstream, as the outflow
+        carries it) and breaks up over ``life`` seconds."""
+        j = np.arange(n)
+        tj = t + j * life / n + self.phase * 3.0
+        cycle = np.floor(tj / life)
+        frac = (tj - cycle * life) / life
+        u1, u2, u3 = _hash(j, cycle, self.phase + 1.0), _hash(j + 0.25, cycle, self.phase), _hash(j, cycle + 0.25, self.phase)
+        R = self.foam_radius
+        az = 2 * math.pi * u1
+        r = R * (0.3 + 1.1 * frac) * (0.8 + 0.4 * u2)
+        odd = j % 2 == 1
+        x = r * np.cos(az) + np.where(odd, 1.6 * R * frac, 0.0)
+        y = r * np.sin(az) * np.where(odd, 0.6, 1.0)
+        size = (0.12 + 0.1 * self.height) * (0.7 + 0.6 * u3) * (1.0 - 0.4 * frac)
+        bob = 0.04 * self.height * np.sin(2 * math.pi * (2.0 * frac + u2)) * (1.0 - frac)
+        alpha = 0.95 * np.sqrt(1.0 - frac)
+        return np.column_stack([x, y, size, az + 1.2 * frac, bob, alpha])
 
 
 @dataclass(eq=False)
@@ -156,11 +186,12 @@ class FloodMap:
         """Deepest water on a lane between ``s`` and ``s + dist``."""
         return max((p.depth for p in self.puddles.get(lane_id, ()) if p.s1 >= s and p.s0 <= s + dist), default=0.0)
 
-    def limit(self, lane_id: int, s: float, decel: float = SLOWDOWN) -> float:
-        """Speed limit (m/s) from standing water: wading speed in it, braking smoothly before it."""
+    def limit(self, lane_id: int, s: float, decel: float = SLOWDOWN, length: float = 0.0) -> float:
+        """Speed limit (m/s) from standing water for a car whose front is at ``s``: wading speed
+        until its rear (``length`` behind) is out, braking smoothly before the water."""
         best = math.inf
         for p in self.puddles.get(lane_id, ()):
-            if p.s1 < s:
+            if p.s1 < s - length:
                 continue
             gap = max(p.s0 - s, 0.0)
             best = min(best, math.sqrt(WADE_SPEED**2 + 2 * decel * gap))

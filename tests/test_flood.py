@@ -40,7 +40,8 @@ def test_flood_leaves_a_clear_lane_and_closes_the_hazards(small_world):
         assert all(lane_id in depth for lane_id in lanes)  # the whole street is under water
         clear = [lane_id for lane_id in lanes if depth[lane_id] < DEEP and not sim.flood.geysers_on(lane_id)]
         assert clear  # one lane can always be driven
-        for g in z.geysers:  # every fountain is inside a closed span of its lane
+        for g in z.geysers:  # every fountain is inside a closed span of its lane, and a low boil
+            assert 0.3 <= g.height <= 1.2
             assert any(a <= g.s - GEYSER_RADIUS and g.s + GEYSER_RADIUS <= b for a, b in sim.static_blocks[g.lane])
         for p in z.puddles:  # deep water is closed over its whole length
             if p.depth >= DEEP:
@@ -86,7 +87,7 @@ def test_traffic_wades_slowly_and_never_drives_over_a_fountain(small_world):
                 if v.state != "drive" or v.external:
                     continue
                 if sim.flood.depth(lane_id, v.s - v.length / 2) > 0:
-                    assert v.v <= WADE_SPEED + 0.3
+                    assert v.v <= WADE_SPEED + 0.3  # every vehicle type: an ambulance wades too
                 for g in sim.flood.geysers_on(lane_id):
                     assert not (v.s - v.length - GEYSER_RADIUS < g.s < v.s + GEYSER_RADIUS)
     assert sim.stats.arrived > 0 and sim.stats.teleported <= 3
@@ -99,6 +100,7 @@ def test_water_ahead_brakes_smoothly():
     assert limits == sorted(limits, reverse=True)
     assert limits[-1] == pytest.approx(WADE_SPEED) and limits[-2] == pytest.approx(WADE_SPEED)
     assert fm.limit(0, 150.0) == math.inf and fm.limit(1, 120.0) == math.inf
+    assert fm.limit(0, 144.0, length=4.6) == pytest.approx(WADE_SPEED)  # until the rear is out of the water
     assert fm.depth(0, 120.0) == 0.1 and fm.depth(0, 99.0) == 0.0
     assert fm.depth_ahead(0, 50.0, 60.0) == 0.1 and fm.depth_ahead(0, 50.0, 40.0) == 0.0
 
@@ -118,6 +120,12 @@ def test_fountain_follows_its_pressure_head():
     assert seen[:, 2].max() <= heights.max() + 0.05  # ballistic: no blob rises above the jet
     assert np.hypot(seen[:, 0], seen[:, 1]).max() < 3.0  # and they fall back near the manhole
     assert np.allclose(g.spray(7.0), g.spray(7.0))
+    foam = np.concatenate([g.churn(t) for t in np.arange(0.0, 20.0, 0.1)])
+    assert np.allclose(g.churn(7.0), g.churn(7.0))
+    r = np.hypot(foam[:, 0], foam[:, 1])
+    assert r.max() < 3.5 * g.foam_radius and np.abs(foam[:, 4]).max() < 0.1 * g.height  # carried off, bobbing at the surface
+    assert foam[:, 0].mean() > 0.3  # the current takes the foam downstream (+x)
+    assert ((foam[:, 5] >= 0) & (foam[:, 5] <= 1)).all()
 
 
 def test_box_distance():
@@ -157,6 +165,33 @@ def test_autopilot_heads_for_the_clear_lane(small_world):
     pytest.skip("no flood with a closed lane in the small test city")
 
 
+def test_autopilot_sees_a_fountain_deep_inside_the_water(small_world):
+    # the water starts within the look-ahead but the fountain's closure lies beyond it: the lane
+    # must still count as closed, or the car changes into it and has to change back in the flood
+    pytest.importorskip("mujoco")
+    from metatraffic3d.driving.ego import EgoTracker
+    from metatraffic3d.driving.expert import LOOK, ExpertDriver
+    from metatraffic3d.traffic.flood import Geyser
+
+    sim = _sim(small_world, seed=5)
+    net = sim.net
+    de = max((d for d in net.dedges.values() if len(d.drive) >= 2), key=lambda d: min(net.lanes[i].length for i in d.drive))
+    lanes = [net.lanes[i] for i in de.drive]
+    if min(lane.length for lane in lanes) < LOOK + 30.0:
+        pytest.skip("no long multi-lane street in the small test city")
+    water0, closure0 = LOOK - 15.0, LOOK + 8.0  # seen from s = 0: water inside the look-ahead, the fountain beyond
+    sim.flood.add([Puddle(lane.id, water0, lane.length - 5.0, 0.08) for lane in lanes], [])
+    shallow, fountain = lanes[0], lanes[1]  # the fountain lane is the one the car is in
+    x, y, _ = fountain.path.pose_at(closure0 + 7.0)
+    sim.flood.add([], [Geyser(x, y, fountain.id, closure0 + 7.0, 0.6)])
+    sim.static_blocks.setdefault(fountain.id, []).append((closure0, closure0 + 14.0))
+    tr = EgoTracker(sim)
+    tr.spawn(fountain.id, 0.5, (de.id ^ 1, 10.0))
+    ex = ExpertDriver(tr)
+    assert ex._lane_cost(tr.veh, fountain, fountain.id) >= 100.0
+    assert ex._lane_cost(tr.veh, fountain, shallow.id) < 100.0
+
+
 @pytest.mark.slow
 def test_driving_env_flood_scenario(small_world, tmp_path):
     pytest.importorskip("mujoco")
@@ -169,13 +204,26 @@ def test_driving_env_flood_scenario(small_world, tmp_path):
     if env.scenario != "flood":
         pytest.skip("no street in the small test city can flood")
     assert env.weather == "rain" and env.sim.flood.geysers
-    wet = 0
+    wet = waked = 0
     for _ in range(900):
         obs, r, term, trunc, info = env.step(env.expert_action())
         wet += env.depth > 0
+        waked += env.city._wakes_shown > 0
         if term or trunc:
             break
     kinds = [e["kind"] for e in info["privileged"]["infractions"]]
     assert wet > 0  # it drove through the water
+    assert waked > 0  # pushing a bow wave
     assert not {"collision", "geyser", "deep_water", "blocking"} & set(kinds)
     assert info["reason"] != "flooded"
+
+
+def test_water_texture_tiles_seamlessly():
+    from metatraffic3d.backends.mujoco.scene import water_texture
+
+    img = water_texture(128).astype(float).mean(-1)
+    inner_u = np.abs(np.diff(img, axis=1)).mean()
+    inner_v = np.abs(np.diff(img, axis=0)).mean()
+    assert np.abs(img[:, 0] - img[:, -1]).mean() < 1.5 * inner_u  # no seam where copies meet along the lane
+    assert np.abs(img[0] - img[-1]).mean() < 1.5 * inner_v  # nor across it
+    assert inner_v > 1.5 * inner_u  # streaks run along the lane

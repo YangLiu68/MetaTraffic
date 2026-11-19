@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import pytest
 
 mujoco = pytest.importorskip("mujoco")
@@ -78,3 +79,35 @@ def test_tyre_grip_follows_set_friction():
 def test_drowned_engine_gives_no_drive():
     st = _coast(speed=0.0, throttle=1.0, dead=True, seconds=2.0)
     assert abs(st.speed) < 0.2
+
+
+def _tyre_load(depth: float, seconds: float = 3.0):
+    """Total tyre contact force (N) and body height after standing in water of ``depth``."""
+    xml = (f'<mujoco><compiler angle="radian"/><option timestep="0.002" integrator="implicitfast"/>'
+           f'<worldbody><geom type="plane" size="500 500 1" contype="1" conaffinity="1"/>{ego_xml()}</worldbody>'
+           f'<actuator>{ego_actuators()}</actuator></mujoco>')  # fmt: skip
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    car = EgoCar(m, d)
+    car.place(0, 0, 0.0, 0.0, 0.0)
+    car.water_depth = depth
+    car.act(0.0, 0.0, 1.0, "1")
+    for _ in range(int(seconds / 0.002)):
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    f6, load = np.zeros(6), 0.0
+    for i in range(d.ncon):
+        c = d.contact[i]
+        if {c.geom1, c.geom2} & set(car.tyres):
+            mujoco.mj_contactForce(m, d, i, f6)
+            load += f6[0]
+    return load, float(d.qpos[car.root_qpos + 2]), m.body_subtreemass[car.body] * 9.81
+
+
+def test_water_above_the_underbody_unloads_the_tyres_and_a_car_floats_without_flying_off():
+    dry, z_dry, weight = _tyre_load(0.0)
+    wet, _, _ = _tyre_load(0.3)
+    assert dry == pytest.approx(weight, rel=0.03)
+    assert 0.3 * weight < wet < 0.6 * weight  # a foot of water takes about half the weight off
+    afloat, z, _ = _tyre_load(0.6)
+    assert afloat < 0.05 * weight and 0.1 < z - z_dry < 0.3  # lifted to where buoyancy = weight, no further

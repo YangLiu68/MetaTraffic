@@ -304,10 +304,11 @@ physics.
 * **Floods** (rain only, `traffic/flood.py`): storm drains back up on multi-lane streets, low
   ones first. Water stands over 28-60 m of every lane, deeper at the kerb than at the crown
   (sometimes the other way round), and 1-3 lifted manholes throw up pulsing fountains. Lanes
-  deeper than 25 cm and the lane around each fountain are closed to traffic, everyone slows to
-  wading speed (15 km/h) before the water, and at least one lane is always shallow and free of
-  fountains. Floods draw from their own random stream, so episodes without rain keep exactly the
-  incidents they had before floods existed.
+  deeper than 25 cm and the lane around each fountain are closed to traffic, every vehicle
+  (ambulances included) slows to wading speed (15 km/h) before the water and keeps it until its
+  rear is out, and at least one lane in each direction is always shallow and free of fountains
+  and works. Floods draw from their own random stream (layout and duration), so episodes keep
+  exactly the other incidents they had before floods existed.
 * **Weather and lighting**: clear, overcast, dusk, night (dim, street-lit), rain (road friction
   0.65) and fog; drivers keep longer gaps and slow down in bad conditions.
 
@@ -409,11 +410,11 @@ logs infractions as `{"kind", "t", ...}` events in `info["privileged"]["infracti
 | `geyser` | the car's footprint within 1.5 m of a manhole fountain (once per contact) |
 | `deep_water` | driving into water 25 cm deep or more |
 | `water_speed` | more than 18 km/h in standing water |
-| `blocking` | stopped for more than 5 s with nothing in the way: in a flood with no car within 12 m ahead, or anywhere the traffic model would already be driving on (a green light, a granted turn, a free lane) |
+| `blocking` | stopped for more than 5 s with nothing in the way: in a flood with no car and no closure within 12 m ahead, or anywhere the traffic model would already be driving on (a green light, a granted turn, a free lane) |
 
 `info["privileged"]` also carries the autopilot's action for the current state, the remaining
 route length, the pose, speed, weather and time, the water depth under the car, the seconds
-spent blocking and the delay caused to cars queued behind it: useful for imitation labels,
+spent blocking and the delay that blocking caused to cars queued behind it: useful for imitation labels,
 reward shaping or debugging, and never part of the observation.
 
 ### Floods and manhole fountains
@@ -423,33 +424,46 @@ fountains, and a robotaxi stopped in the shallowest of the flooded lanes, the on
 needed, while traffic squeezed around it through deeper water. MetaTraffic turns that into a
 scenario an agent can learn from cameras alone:
 
-* **What the agent sees**: brown standing water over the lanes (darker and muddier where it is
-  deeper), white pulsing fountains with foam and a lifted cover, and the other cars slowing down
-  and changing lanes around them.
+* **What the agent sees**: muddy standing water over the lanes (darker where it is deeper) with
+  silt and foam streaks drawn out along the street, low white boils of foam where manholes
+  erupt, bow waves pushed ahead of cars driving through the water, and the other cars slowing
+  down and changing lanes around the fountains.
 * **What happens to the car**: water drags on the tyres and, above the 15 cm ground clearance,
-  on the body (`F = 1/2 rho Cd A v^2` on the wetted frontal area); above 29 km/h in water the
-  tyres aquaplane (grip falls to as little as 30%); a fountain lifts the car with the jet's
-  momentum flux and shoves it sideways; water at the air intake (35 cm) kills the engine.
+  on the body (`F = 1/2 rho Cd A v^2` on the wetted frontal area) and lifts it (buoyancy
+  `rho g f A_footprint h_submerged`, `f = 0.65` because cars are not watertight: a foot of water
+  takes about half the weight off the tyres, and at ~40 cm the car floats, so grip goes with
+  depth); above 29 km/h in water the tyres aquaplane (grip falls to as little as 30%); a fountain
+  lifts the car with the jet's momentum flux and shoves it sideways; water at the air intake
+  (35 cm) kills the engine.
 * **How a fountain is modelled** (`Geyser` in `traffic/flood.py`): the surcharged sewer holds a
-  pressure head `H` (0.8-2.6 m) above the street, so water leaves the manhole at
-  `v0 = sqrt(2 g H)` and rises about `H`. The head breathes every 2.5-4.5 s and jumps when air
-  trapped in the pipe escapes (seeded surges), so a fountain is 30-160% of its nominal height
-  from moment to moment. The force on a car over the manhole is `rho A v0^2 = 2 rho g A H`
-  (about 6 kN for a 1.5 m jet, half the car's weight). Everything is a pure function of time,
-  so replays and evaluation routes see exactly the same water.
-* **How a fountain is drawn** (MuJoCo, `backends/mujoco/runtime.py`): a dense jet core to 80% of
-  the current height breaking into a crown, a water mound over the manhole, a faint mist shell,
-  churned foam and two ripple rings running outward over the flood, the lifted manhole lid
-  rocking beside the hole, and 40 ballistic water blobs per fountain: each blob slot relaunches
-  every flight time at the exit speed of its launch moment with a hashed steep elevation and
-  azimuth, follows `z = vz t - g t^2 / 2`, grows as it breaks up and fades out. Blobs are drawn
-  for fountains within 80 m of the car. Measured on the test city: animating 4 fountains and 160
-  water pieces takes 0.4 ms per step, and drawing the blobs adds under 1 ms to a 160x96 camera
-  image (12.5 vs 11.7 ms).
+  pressure head `H` above the street, so water leaves the manhole at `v0 = sqrt(2 g H)` and rises
+  about `H`. In a city cloudburst `H` is small: the Oak Street fountains boil 0.3-1 m out of the
+  water as wide churning mounds, not tall jets, so `H` is drawn from 0.3-1.2 m. The head breathes
+  every 2.5-4.5 s and jumps when air trapped in the pipe escapes (seeded surges), so a fountain is
+  30-160% of its nominal height from moment to moment. The force on a car over the manhole is
+  `rho A v0^2 = 2 rho g A H` (about 3 kN for a 0.75 m boil, a fifth of the car's weight).
+  Everything is a pure function of time, so replays and evaluation routes see exactly the same
+  water.
+* **How a fountain is drawn** (MuJoCo, `backends/mujoco/runtime.py`), checked frame by frame
+  against the Oak Street videos: a low mound of matte, speckled foam lumps over the manhole (2-3x
+  as wide as it is tall) whose centre rises and falls with the jet while the others churn on
+  their own beat; ragged white water around it and a plume carried downhill along the lane;
+  ripples running outward; the lifted lid rocking beside the hole; ballistic spray (each blob
+  slot relaunches every flight time at the exit speed of its launch moment with a hashed
+  elevation and azimuth, follows `z = vz t - g t^2 / 2`, breaks up and fades); and foam lumps
+  carried away on the surface, bobbing as they go. Foam is matte with a little emission (aerated
+  water scatters light; a smooth glossy white reads as cotton wool or soap bubbles). The water is
+  one tiling texture of silt and foam streaks along the lane, made periodic by filtering noise
+  with an anisotropic Gaussian in Fourier space, tinted per lane piece by depth. Fountains
+  farther than 35 m drop their spray, surface foam, ripples and lid (under a pixel at 160x96).
+  Measured on the test city: the flood adds about 5.5 ms to a 160x96 camera image (water 3.5 ms,
+  fountains 2 ms).
 * **What is rewarded**: going around fountains and through the shallowest lane at wading speed,
   and not stopping where others need to pass (`blocking`, above).
 * **Teacher**: the autopilot weighs every lane of the street for closures (works, fountains,
-  deep water) and water depth over the next 75 m, changes one lane at a time toward the best,
+  deep water) and water depth over the next 75 m, and for closures over the whole stretch of
+  water ahead (a fountain 50 m into the flood must not lure it into a lane it would have to
+  leave again in the water), changes one lane at a time toward the best,
   takes its speed from the lane it is moving into while changing, and keeps rolling at wading
   speed. The same logic lets it drive around road works instead of waiting behind them.
 * **Using it**: `DrivingEnv(..., flood_share=0.3)` makes 30% of episodes rainy with a flood on

@@ -21,6 +21,8 @@ from ...traffic.sim import PARKED
 from ...traffic.vehicles import TYPES
 from ...world import World
 from .scene import (
+    BOIL_LUMPS,
+    CHURN_BLOBS,
     G_PROPS,
     GEYSER_POOL,
     HFIELD_PAD,
@@ -29,6 +31,7 @@ from .scene import (
     PED_POOL,
     PROP_POOLS,
     SPRAY_BLOBS,
+    WAKE_POOL,
     WATER_POOL,
     VehicleSlots,
     build_mjcf,
@@ -113,11 +116,17 @@ class MujocoCity:
                           enumerate(self.prop_pools.get(a, []))}  # fmt: skip
         self.lit = [(mid(f"lit{i}"), m.geom(f"lit{i}").id) for i in range(LIT_LAMPS)] if world.signals else []
         self.water = [(mid(f"water{i}"), m.geom(f"water{i}").id) for i in range(WATER_POOL)] if self.slots.flood else []
-        parts = ("foam", "ripple0", "ripple1", "dome", "jet", "crown", "mist", "cover")
+        parts = ("foam0", "foam1", "foam2", "plume", "ripple0", "ripple1", "cover") + tuple(f"lump{q}" for q in range(len(BOIL_LUMPS)))
         self.geyser_slots = [(mid(f"geyser{i}"), {p: m.geom(f"geyser{i}_{p}").id for p in parts},
-                              np.array([m.geom(f"geyser{i}_p{j}").id for j in range(SPRAY_BLOBS)]))
+                              np.array([m.geom(f"geyser{i}_p{j}").id for j in range(SPRAY_BLOBS)]),
+                              np.array([m.geom(f"geyser{i}_c{j}").id for j in range(CHURN_BLOBS)]))
                              for i in range(GEYSER_POOL)] if self.slots.flood else []  # fmt: skip
-        self.spray_radius = 80.0  # fountains farther than this from the focus are drawn without blobs
+        self.wake_slots = [(mid(f"wake{i}"), [m.geom(f"wake{i}_{p}").id for p in ("bow", "l", "r")])
+                           for i in range(WAKE_POOL)] if self.slots.flood else []  # fmt: skip
+        self._wakes_shown = len(self.wake_slots)
+        self._downstream: dict[int, float] = {}  # id(geyser) -> direction the water runs off (rad)
+        self.ego_body = m.body("ego").id if self.slots.ego else -1
+        self.spray_radius = 35.0  # farther fountains drop spray, foam lumps, ripples and lid (under a pixel at 160x96)
         self._water_pieces: list[tuple] = []
         self._water_key = None
         self._flood_version = -1
@@ -360,11 +369,10 @@ class MujocoCity:
                     n = max(1, math.ceil((p.s1 - p.s0) / 6.0))
                     ds = (p.s1 - p.s0) / n
                     k = min(p.depth / 0.4, 1.0)  # deeper water: darker, muddier, less see-through
+                    rgba = (0.46 - 0.24 * k, 0.40 - 0.22 * k, 0.31 - 0.18 * k, 0.5 + 0.45 * k)  # streaks: the texture
                     for j in range(n):
                         x, y, h = lane.path.pose_at(p.s0 + (j + 0.5) * ds)
-                        ripple = 0.025 * math.sin(1.7 * j + 0.9 * lane_id)  # a little unevenness
-                        rgba = (0.46 - 0.24 * k + ripple, 0.40 - 0.22 * k + ripple, 0.31 - 0.18 * k + ripple, 0.45 + 0.5 * k)
-                        pieces.append((x, y, h, ds + 0.3, lane.width + 0.1, rgba))
+                        pieces.append((x, y, h, ds + 0.06, lane.width + 0.02, rgba))  # barely overlapping: no dark seams
             self._water_pieces = pieces
         key = (round(fx / 10), round(fy / 10), self._flood_version)
         if key != self._water_key:
@@ -377,41 +385,109 @@ class MujocoCity:
             for k, _ in self.water[len(near):]:
                 self._hide(k)
         t = sim.time
+        if flood.version != self._flood_version or len(self._downstream) != len(flood.geysers):
+            self._downstream = {id(g): self._runoff(sim, g) for g in flood.geysers}
         geysers = sorted(flood.geysers, key=lambda g: (g.x - fx) ** 2 + (g.y - fy) ** 2)[: len(self.geyser_slots)]
-        for (k, gid, blobs), g in zip(self.geyser_slots, geysers):
-            self._place(k, g.x, g.y, g.phase, 0.5, 0.5, 0.0)  # shows the body (all its geoms) if it was hidden
-            self._draw_fountain(g, t, gid, blobs, near=(g.x - fx) ** 2 + (g.y - fy) ** 2 < self.spray_radius**2)
+        for (k, gid, spray, churn), g in zip(self.geyser_slots, geysers):
+            self._place(k, g.x, g.y, self._downstream.get(id(g), 0.0), 0.5, 0.5, 0.0)  # shows the body if it was hidden
+            self._draw_fountain(g, t, gid, spray, churn, near=(g.x - fx) ** 2 + (g.y - fy) ** 2 < self.spray_radius**2)
         for k, *_ in self.geyser_slots[len(geysers):]:
             self._hide(k)
+        self._sync_wakes(sim, fx, fy)
 
-    def _draw_fountain(self, g, t: float, gid: dict, blobs: np.ndarray, near: bool) -> None:
-        """Pose and size every part of one fountain for time ``t`` (manhole frame, z up from the ground)."""
+    def _runoff(self, sim, g) -> float:
+        """Heading (rad) of the water running off a fountain: along its lane, downhill."""
+        lane = sim.net.lanes[g.lane]
+        x, y, h = lane.path.pose_at(g.s)
+        ahead = lane.path.pose_at(min(g.s + 8.0, lane.length))
+        behind = lane.path.pose_at(max(g.s - 8.0, 0.0))
+        height = self.world.terrain.height
+        return h if float(height(ahead[0], ahead[1])) <= float(height(behind[0], behind[1])) else h + math.pi
+
+    def _draw_fountain(self, g, t: float, gid: dict, spray: np.ndarray, churn: np.ndarray, near: bool) -> None:
+        """Pose and size every part of one fountain for time ``t`` (manhole frame: z up from the
+        ground, +x downstream). A low churning boil, as the Oak Street fountains: lumps of foam that
+        rise and fall with the jet, white water around them, foam carried away on the current."""
         m = self.model
         h = g.jet(t)
         surf = 0.105  # water surface above the ground
-        m.geom_size[gid["foam"], 0] = 1.25 + 0.2 * h + 0.12 * math.sin(2.3 * t + g.phase)
-        for i in (0, 1):  # rings running outward from the manhole and fading
-            f = (0.6 * t + 0.5 * i + g.phase) % 1.0
-            r = 1.0 + 2.6 * f
-            m.geom_size[gid[f"ripple{i}"]] = (r, r, 0.008)
-            m.geom_rgba[gid[f"ripple{i}"], 3] = 0.3 * (1.0 - f)
-        m.geom_size[gid["dome"]] = (0.45 + 0.2 * h, 0.45 + 0.2 * h, 0.12 + 0.22 * h)
-        core = 0.8 * h  # the core stays solid to ~80% of the height, then breaks into the crown
-        m.geom_size[gid["jet"]] = (0.17 + 0.04 * h, core / 2, 0.0)
-        m.geom_pos[gid["jet"], 2] = surf + core / 2
-        m.geom_size[gid["crown"]] = (0.25 + 0.22 * h, 0.25 + 0.22 * h, 0.12 + 0.12 * h)
-        m.geom_pos[gid["crown"], 2] = surf + core
-        m.geom_size[gid["mist"]] = (0.6 + 0.35 * h, 0.6 + 0.35 * h, 0.2 + 0.55 * h)
-        m.geom_pos[gid["mist"], 2] = surf + 0.4 * h
-        m.geom_pos[gid["cover"], 2] = 0.16 + 0.03 * math.sin(5.0 * t + g.phase)  # the lid rocks in the outflow
+        R = g.foam_radius
+        ph = g.phase
+        b = lambda w, k=1.0: 1.0 + 0.07 * math.sin(w * t + k * ph)  # noqa: E731  (breathing)
+        m.geom_size[gid["foam0"]] = (R * b(1.9), 0.85 * R * b(2.3, 2.0), 0.012)
+        m.geom_size[gid["foam1"]] = (0.8 * R * b(1.4, 3.0), 0.55 * R, 0.012)
+        m.geom_pos[gid["foam1"], :2] = (0.55 * R, 0.3 * R)
+        m.geom_size[gid["foam2"]] = (0.7 * R * b(1.7, 1.5), 0.5 * R, 0.012)
+        m.geom_pos[gid["foam2"], :2] = (-0.45 * R, -0.35 * R)
+        m.geom_size[gid["plume"]] = (1.6 * R, 0.45 * R * b(1.1), 0.01)
+        m.geom_pos[gid["plume"], 0] = 1.5 * R
+        for i in (0, 1):  # rings running outward from the boil and fading
+            f = (0.5 * t + 0.5 * i + ph) % 1.0
+            r = R * (0.9 + 1.5 * f)
+            m.geom_size[gid[f"ripple{i}"]] = (r, r, 0.006)
+            m.geom_rgba[gid[f"ripple{i}"], 3] = 0.35 * (1.0 - f)
+        W = 0.35 + 0.8 * g.height  # the boil is 2-3x as wide as it is tall
+        for q, (ox, oy, sx, sy, frac, _) in enumerate(BOIL_LUMPS):
+            gi = gid[f"lump{q}"]
+            if q == 0:  # the mound over the manhole rises and falls with the jet
+                hz, wob = max(h, 0.12), b(2.9)
+            else:  # the lumps around it churn on their own beat
+                hz = frac * h * (0.75 + 0.35 * math.sin((2.1 + 0.37 * q) * t + 1.9 * q + ph))
+                wob = b(1.6 + 0.3 * q, q)
+            m.geom_size[gi] = (sx * W * wob, sy * W / wob, max(hz, 0.05))
+            m.geom_pos[gi] = (ox * W, oy * W, surf - 0.03)
+        m.geom_pos[gid["cover"], 2] = 0.16 + 0.03 * math.sin(5.0 * t + ph)  # the lid rocks in the outflow
+        detail = [gid[p] for p in ("foam1", "foam2", "ripple0", "ripple1", "cover")]
+        m.geom_group[detail] = G_PROPS if near else G_OFF
         if near:
-            sp = g.spray(t, len(blobs))
-            m.geom_pos[blobs] = sp[:, :3] + (0.0, 0.0, surf)
-            m.geom_size[blobs, 0] = sp[:, 3]
-            m.geom_rgba[blobs, 3] = sp[:, 4]
-            m.geom_group[blobs] = np.where(sp[:, 4] > 0.02, G_PROPS, G_OFF)  # fallen blobs are not drawn
+            sp = g.spray(t, len(spray))
+            m.geom_pos[spray] = sp[:, :3] + (0.0, 0.0, surf)
+            m.geom_size[spray, 0] = sp[:, 3]
+            m.geom_rgba[spray, 3] = sp[:, 4]
+            m.geom_group[spray] = np.where(sp[:, 4] > 0.02, G_PROPS, G_OFF)  # fallen blobs are not drawn
+            c = g.churn(t, len(churn))
+            m.geom_pos[churn] = np.column_stack([c[:, 0], c[:, 1], surf + 0.005 + c[:, 4]])
+            m.geom_size[churn] = np.column_stack([c[:, 2], 0.65 * c[:, 2], 0.3 * c[:, 2]])
+            m.geom_quat[churn] = np.column_stack([np.cos(c[:, 3] / 2), np.zeros(len(c)), np.zeros(len(c)), np.sin(c[:, 3] / 2)])
+            m.geom_rgba[churn, 3] = c[:, 5]
+            m.geom_group[churn] = G_PROPS
         else:
-            m.geom_group[blobs] = G_OFF
+            m.geom_group[spray] = G_OFF
+            m.geom_group[churn] = G_OFF
+
+    def _sync_wakes(self, sim, fx: float, fy: float) -> None:
+        """Bow waves ahead of the cars driving through water nearest the focus: bigger with speed
+        and depth (a car at walking pace barely makes one)."""
+        flood, m = sim.flood, self.model
+        cars = []
+        for lane_id in flood.puddles:
+            for v in sim.lane_veh[lane_id]:
+                if v.v < 1.0 or v.state != "drive":
+                    continue
+                depth = flood.depth(lane_id, v.s)
+                if depth < 0.02:
+                    continue
+                if v.kind == "ego" and self.ego_body >= 0:  # the simulated car, not its lane projection
+                    x, y = self.data.xpos[self.ego_body, :2]
+                    r = self.data.xmat[self.ego_body]
+                    h = math.atan2(r[3], r[0])
+                else:
+                    x, y, h = sim.pose(v)
+                cars.append(((x - fx) ** 2 + (y - fy) ** 2, x, y, h, v, depth))
+        cars.sort(key=lambda c: c[0])
+        n = min(len(cars), len(self.wake_slots))
+        for (k, (bow, left, right)), (_, x, y, h, v, depth) in zip(self.wake_slots, cars[:n]):
+            a = min(v.v / 5.0, 1.0) * min(depth / 0.1, 1.0)
+            ahead = v.length / 2 + 0.15
+            self._place(k, x + math.cos(h) * ahead, y + math.sin(h) * ahead, h, 1.0, 2.0, 0.0)
+            m.geom_size[bow] = (0.25 + 0.35 * a, 0.85 + 0.3 * a, 0.05 + 0.18 * a)
+            for g, side in ((left, 1.0), (right, -1.0)):
+                m.geom_size[g] = (0.6 + 0.8 * a, 0.12 + 0.14 * a, 0.03 + 0.07 * a)
+                m.geom_pos[g] = (-0.8 - 0.5 * a, side * (0.95 + 0.15 * a), 0.1)
+            m.geom_rgba[[bow, left, right], 3] = (0.7 + 0.3 * a, 0.55 + 0.4 * a, 0.55 + 0.4 * a)
+        for k, _ in self.wake_slots[n:self._wakes_shown]:
+            self._hide(k)
+        self._wakes_shown = n
 
 
 class VideoWriter:

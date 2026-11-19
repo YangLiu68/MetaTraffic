@@ -414,7 +414,7 @@ class IncidentManager:
             if any(g.lane == p.lane and abs(g.s - s) < 15.0 for g in geysers):
                 continue
             x, y, _ = lanes[k].path.pose_at(s)
-            geysers.append(Geyser(x, y, p.lane, s, float(rng.uniform(0.8, 2.6)), float(rng.uniform(0, 2 * math.pi)),
+            geysers.append(Geyser(x, y, p.lane, s, float(rng.uniform(0.3, 1.2)), float(rng.uniform(0, 2 * math.pi)),
                                   float(rng.uniform(2.5, 4.5))))  # fmt: skip
         passable = [p.lane for p in puddles if p.depth < DEEP]
         if all(any(g.lane == lane_id for g in geysers) for lane_id in passable):
@@ -429,9 +429,10 @@ class IncidentManager:
         opp = net.dedges.get(de.id ^ 1)
         if opp is not None and opp.edge == de.edge:
             olanes = [net.lanes[i] for i in opp.drive]
+            busy = any(lane.id in sim.static_blocks for lane in olanes)  # road works there: close nothing more
             for k, lane in enumerate(olanes):
                 d = float(np.clip(depth[min(k, n - 1)] * rng.uniform(0.5, 0.9), 0.03, 0.5))
-                if len(olanes) == 1 or k == len(olanes) - 1:
+                if len(olanes) == 1 or k == len(olanes) - 1 or busy:
                     d = min(d, DEEP - 0.05)  # keep a passable lane that way too
                 p = Puddle(lane.id, (1 - f1) * lane.length, (1 - f0) * lane.length, d)
                 if d >= DEEP:
@@ -441,7 +442,7 @@ class IncidentManager:
                         spans.append((lane.id, (p.s0 - 3.0, p.s1)))
                 puddles.append(p)
         x, y = lanes[0].path.point_at((f0 + f1) / 2 * ref)
-        inc = Incident("flood", sim.time, sim.time + self._duration("flood"), (float(x), float(y)),
+        inc = Incident("flood", sim.time, sim.time + float(rng.uniform(*DURATION["flood"])), (float(x), float(y)),
                        puddles=puddles, geysers=geysers)  # fmt: skip
         for lane_id, span in spans:
             sim.static_blocks.setdefault(lane_id, []).append(span)
