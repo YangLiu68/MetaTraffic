@@ -138,20 +138,21 @@ def test_box_distance():
 def test_autopilot_heads_for_the_clear_lane(small_world):
     pytest.importorskip("mujoco")
     from metatraffic3d.driving.ego import EgoTracker
-    from metatraffic3d.driving.expert import ExpertDriver
+    from metatraffic3d.driving.expert import SEE, ExpertDriver
 
     sim = _sim(small_world, seed=5)
     net = sim.net
     for inc, z in _floods(sim, range(20)):
         de = net.dedges[net.lanes[z.puddles[0].lane].dedge]
-        bad = {p.lane for p in z.puddles if p.depth >= DEEP} | {g.lane for g in z.geysers}
+        s0 = max(min(p.s0 for p in z.puddles) - 10.0, 6.0)
+        # lanes closed (deep water, a fountain) within what the cameras can make out from s0
+        bad = {li for li in de.drive if sim.static_block_ahead(li, s0) < SEE or sim.flood.depth_ahead(li, s0, SEE) >= DEEP}
         start = next((lane_id for lane_id in de.drive if lane_id in bad), None)
-        if start is None:
+        if start is None or len(bad) == len(de.drive):
             inc._finish(z)
             continue
         tr = EgoTracker(sim)
-        p = next(p for p in z.puddles if p.lane == start)
-        tr.spawn(start, max(p.s0 - 40.0, 6.0), (de.id ^ 1, 10.0))
+        tr.spawn(start, s0, (de.id ^ 1, 10.0))
         ex = ExpertDriver(tr)
         v = tr.veh
         costs = {li: ex._lane_cost(v, net.lanes[start], li) for li in de.drive}
@@ -165,22 +166,21 @@ def test_autopilot_heads_for_the_clear_lane(small_world):
     pytest.skip("no flood with a closed lane in the small test city")
 
 
-def test_autopilot_sees_a_fountain_deep_inside_the_water(small_world):
-    # the water starts within the look-ahead but the fountain's closure lies beyond it: the lane
-    # must still count as closed, or the car changes into it and has to change back in the flood
+def test_autopilot_reacts_to_what_the_cameras_can_see(small_world):
+    # the teacher may only act on a fountain the camera-only student can make out: one well
+    # beyond SEE leaves the lane open, the same fountain within SEE closes it
     pytest.importorskip("mujoco")
     from metatraffic3d.driving.ego import EgoTracker
-    from metatraffic3d.driving.expert import LOOK, ExpertDriver
+    from metatraffic3d.driving.expert import SEE, ExpertDriver
     from metatraffic3d.traffic.flood import Geyser
 
     sim = _sim(small_world, seed=5)
     net = sim.net
     de = max((d for d in net.dedges.values() if len(d.drive) >= 2), key=lambda d: min(net.lanes[i].length for i in d.drive))
     lanes = [net.lanes[i] for i in de.drive]
-    if min(lane.length for lane in lanes) < LOOK + 30.0:
+    if min(lane.length for lane in lanes) < SEE + 40.0:
         pytest.skip("no long multi-lane street in the small test city")
-    water0, closure0 = LOOK - 15.0, LOOK + 8.0  # seen from s = 0: water inside the look-ahead, the fountain beyond
-    sim.flood.add([Puddle(lane.id, water0, lane.length - 5.0, 0.08) for lane in lanes], [])
+    closure0 = SEE + 25.0
     shallow, fountain = lanes[0], lanes[1]  # the fountain lane is the one the car is in
     x, y, _ = fountain.path.pose_at(closure0 + 7.0)
     sim.flood.add([], [Geyser(x, y, fountain.id, closure0 + 7.0, 0.6)])
@@ -188,7 +188,9 @@ def test_autopilot_sees_a_fountain_deep_inside_the_water(small_world):
     tr = EgoTracker(sim)
     tr.spawn(fountain.id, 0.5, (de.id ^ 1, 10.0))
     ex = ExpertDriver(tr)
-    assert ex._lane_cost(tr.veh, fountain, fountain.id) >= 100.0
+    assert ex._lane_cost(tr.veh, fountain, fountain.id) < 100.0  # 55 m away: not visible yet
+    tr.veh.s = closure0 - SEE + 10.0
+    assert ex._lane_cost(tr.veh, fountain, fountain.id) >= 100.0  # 20 m away: go round it
     assert ex._lane_cost(tr.veh, fountain, shallow.id) < 100.0
 
 

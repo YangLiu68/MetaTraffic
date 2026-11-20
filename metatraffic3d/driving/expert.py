@@ -9,7 +9,10 @@ improves on it.
 
 Lane choice weighs, for every lane of the street, closures ahead (road works, manhole fountains,
 deep water), the deepest water ahead and whether the lane allows the planned turn, and changes
-one lane at a time toward the best. While changing lanes it takes its speed from the lane it is
+one lane at a time toward the best. Closures and water count only within ``SEE`` metres, about
+as far as the 160x96 cameras make them out: a teacher that changes lanes for a fountain 60 m
+away (two white pixels) teaches a camera-only student to change lanes for no visible reason,
+and the student learns to ignore it and ends up stopped in front of the fountain. While changing lanes it takes its speed from the lane it is
 moving into, so a closed lane ahead makes it go around instead of stopping in front of it, and
 it keeps rolling at wading speed through floods rather than freezing in them. When the lane it
 needs has no gap it drops back behind the cars there rather than keeping pace beside them until
@@ -28,7 +31,7 @@ from ..traffic.flood import GEYSER_RADIUS, box_distance
 from ..traffic.sim import LANE
 from .ego import EgoTracker
 
-LOOK = 75.0  # m: closures and water this far ahead decide the lane
+SEE = 30.0  # m: closures and water this far ahead decide the lane (what the cameras can make out)
 CHANGE_LOOK = 12.0  # m: shortest pure-pursuit look-ahead while changing lanes (see ``act``)
 
 
@@ -52,16 +55,9 @@ class ExpertDriver:
         tgt = net.lanes[li]
         s = v.s * tgt.length / max(lane.length, 1e-3)
         cost = 0.05 * abs(tgt.index - lane.index)
-        # closures count over the whole stretch of water ahead, not just LOOK: a fountain can sit
-        # 50 m into a flood, and changing into its lane only to change back is how a car ends up
-        # stopped in the water waiting for a gap
-        look = LOOK
-        for p in sim.flood.puddles.get(li, ()):
-            if p.s1 >= s and p.s0 <= s + LOOK:
-                look = max(look, p.s1 - s + 10.0)
-        if sim.static_block_ahead(li, s) < look:
+        if sim.static_block_ahead(li, s) < SEE:
             cost += 100.0
-        cost += 10.0 * sim.flood.depth_ahead(li, s, LOOK)
+        cost += 10.0 * sim.flood.depth_ahead(li, s, SEE)
         if v.next_de is not None and v.next_de not in tgt.out_conns:
             cost += 1.0
         return cost
