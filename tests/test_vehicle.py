@@ -113,8 +113,9 @@ def test_water_above_the_underbody_unloads_the_tyres_and_a_car_floats_without_fl
     assert afloat < 0.05 * weight and 0.1 < z - z_dry < 0.3  # lifted to where buoyancy = weight, no further
 
 
-def _hill_start(twist: float, traction_control: bool = True, seconds: float = 6.0):
-    """Pull away at a third of the throttle up a wet 7% hill whose surface twists (z = twist * x * y)."""
+def _hill_start(twist: float, traction_control: bool = True, seconds: float = 6.0, loads: list | None = None):
+    """Pull away at a third of the throttle up a wet 7% hill whose surface twists (z = twist * x * y).
+    ``loads`` receives each tyre's share of a quarter of the car's weight after settling."""
     n, half = 81, 20.0
     xs = np.linspace(-half, half, n)
     gx, gy = np.meshgrid(xs, xs)  # rows run along y
@@ -137,6 +138,15 @@ def _hill_start(twist: float, traction_control: bool = True, seconds: float = 6.
     for _ in range(1000):  # settle with the brakes on
         car.apply(0.002)
         mujoco.mj_step(m, d)
+    if loads is not None:
+        f6, quarter = np.zeros(6), m.body_subtreemass[car.body] * 9.81 / 4
+        for t in car.tyres:
+            load = 0.0
+            for i in range(d.ncon):
+                if t in (d.contact[i].geom1, d.contact[i].geom2):
+                    mujoco.mj_contactForce(m, d, i, f6)
+                    load += f6[0]
+            loads.append(load / quarter)
     car.act(0.0, 0.3, 0.0, "1")
     for _ in range(int(seconds / 0.002)):
         car.apply(0.002)
@@ -144,11 +154,25 @@ def _hill_start(twist: float, traction_control: bool = True, seconds: float = 6.
     return car.state(0.05)
 
 
-def test_traction_control_pulls_away_up_a_wet_twisted_hill():
-    # the rigid car rests on three wheels where the ground twists; without traction control the
-    # unloaded rear wheel spins the engine to the limiter and the car rolls back down the hill
+def test_sprung_wheels_keep_all_four_tyres_on_twisted_ground_and_pull_away_up_a_wet_hill():
+    # a rigid car on four points rests on three of them where the ground twists: one rear wheel
+    # carried nothing, spun, and the car rolled back down a wet hill at this throttle
+    loads: list = []
     assert _hill_start(0.0).speed > 3.0
-    spun = _hill_start(0.01, traction_control=False)
-    assert spun.speed < 0.0 and spun.rpm > 4000
-    held = _hill_start(0.01)
-    assert held.speed > 0.2 and held.rpm < 2000
+    assert _hill_start(0.01, loads=loads).speed > 3.0
+    assert min(loads) > 0.5, loads
+    assert _hill_start(0.01, traction_control=False).speed > 3.0
+
+
+def test_traction_control_brakes_a_spinning_driven_wheel():
+    xml = (f'<mujoco><compiler angle="radian"/><option timestep="0.002" integrator="implicitfast"/>'
+           f'<worldbody><geom type="plane" size="500 500 1" contype="1" conaffinity="1"/>{ego_xml()}</worldbody>'
+           f'<actuator>{ego_actuators()}</actuator></mujoco>')  # fmt: skip
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    car = EgoCar(m, d)
+    car.place(0, 0, 0.0, 0.0, 0.0)
+    mujoco.mj_forward(m, d)
+    omega = {"fl": 0.0, "fr": 0.0, "rl": 3.0 / 0.33, "rr": 0.0}  # the left rear wheel spins at 3 m/s
+    tc = car._traction_control(omega, 2000.0)
+    assert set(tc) == {"rl"} and 0.0 < tc["rl"] <= 1000.0

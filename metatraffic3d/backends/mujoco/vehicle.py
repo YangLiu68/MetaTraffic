@@ -6,8 +6,11 @@ Action (what an end-to-end policy outputs):
     brake    in [0, 1]   brake torque on all four wheels
     gear     in {R, N, 1, 2, 3, 4, 5}  (index 0..6); shifting takes 0.35 s with no drive torque
 
-Physics: free chassis (1300 kg) on four wheels with tyre contacts (friction set by the
-weather), steerable front knuckles, rear-wheel drive. Engine torque follows a torque curve
+Physics: free chassis (1300 kg) on four sprung wheels with tyre contacts (friction set by the
+weather), steerable front knuckles, rear-wheel drive. Each wheel rides on a spring and damper
+(1.7 Hz, 10 cm of travel each way): a rigid car on four points is held up by three of them
+wherever the ground twists, so on hilly streets one tyre carried no load most of the time and
+traction, braking and hill starts depended on which one it was. Engine torque follows a torque curve
 of engine speed, which follows the driven wheels through the gear and final drive ratios;
 below idle the clutch slips. Gravity, slopes and friction come from MuJoCo.
 
@@ -40,6 +43,10 @@ STEER_RATE = 0.9  # rad/s
 TC_SLIP = 0.5  # m/s: a driven wheel turning this much faster than the ground under it is spinning
 TC_GAIN = 400.0  # N m of traction-control brake per m/s of spin beyond TC_SLIP
 SHIFT_TIME = 0.35
+BODY_MASS = 1231.0  # kg: the sprung chassis and cabin
+SUSP_K = 35000.0  # N/m per wheel: about 1.7 Hz with a quarter of the body on each spring
+SUSP_C = 2300.0  # N s/m per wheel: about a third of critical damping
+SUSP_TRAVEL = 0.10  # m of bump and rebound from the static ride height
 GROUND_CLEARANCE = 0.15  # m: deeper water pushes on the body, not just the tyres
 WATER_CD = 0.5  # drag coefficient of the wetted frontal area
 HULL_FILL = 0.65  # share of the body below the waterline that displaces water (cars are not watertight)
@@ -60,22 +67,27 @@ def engine_torque(rpm: float) -> float:
 
 def ego_xml(prefix: str = "ego", parts_xml: str = "", cameras_xml: str = "", lights_xml: str = "") -> str:
     """MJCF body for the ego car (chassis collides with traffic; wheels with the ground)."""
+    # preloaded so that the static ride height is the design one (joint at 0 under the body's weight)
+    susp = (f'<joint name="{{}}" type="slide" axis="0 0 1" stiffness="{SUSP_K:.0f}" '
+            f'springref="{-BODY_MASS * 9.81 / 4 / SUSP_K:.4f}" damping="{SUSP_C:.0f}" limited="true" '
+            f'range="{-SUSP_TRAVEL} {SUSP_TRAVEL}" armature="0.01"/>')  # fmt: skip
     wheels = []
     for name, x, y, steer in (("fl", WHEEL_BASE / 2, TRACK / 2, True), ("fr", WHEEL_BASE / 2, -TRACK / 2, True),
                               ("rl", -WHEEL_BASE / 2, TRACK / 2, False), ("rr", -WHEEL_BASE / 2, -TRACK / 2, False)):  # fmt: skip
         wheel = (f'<body name="{prefix}_{name}" pos="{0 if steer else x} {0 if steer else y} {0 if steer else WHEEL_R}">'
+                 f'{"" if steer else susp.format(f"{prefix}_{name}_susp")}'
                  f'<joint name="{prefix}_{name}_spin" type="hinge" axis="0 1 0" damping="0.05" armature="0.6"/>'
                  f'<geom name="{prefix}_{name}_tyre" type="cylinder" size="{WHEEL_R} 0.11" euler="1.5708 0 0" mass="20" '
                  f'rgba="0.08 0.08 0.09 1" friction="1.0 0.01 0.0005" condim="6" contype="1" conaffinity="1" group="2" '
                  f'solref="0.004 1" solimp="0.95 0.99 0.001"/></body>')  # fmt: skip
         if steer:
-            wheels.append(f'<body name="{prefix}_{name}_knuckle" pos="{x} {y} {WHEEL_R}">'
+            wheels.append(f'<body name="{prefix}_{name}_knuckle" pos="{x} {y} {WHEEL_R}">{susp.format(f"{prefix}_{name}_susp")}'
                           f'<joint name="{prefix}_{name}_steer" type="hinge" axis="0 0 1" range="-0.65 0.65" damping="20" armature="0.5"/>'
                           f'<geom type="sphere" size="0.06" mass="8" contype="0" conaffinity="0" group="3"/>{wheel}</body>')  # fmt: skip
         else:
             wheels.append(wheel)
     return (f'<body name="{prefix}" pos="0 0 0.6"><freejoint name="{prefix}_root"/>'
-            f'<geom name="{prefix}_chassis" type="box" size="2.2 0.88 0.32" pos="0 0 0.72" mass="1230" '
+            f'<geom name="{prefix}_chassis" type="box" size="2.2 0.88 0.32" pos="0 0 0.72" mass="{BODY_MASS - 1:.0f}" '
             f'rgba="0 0 0 0" contype="2" conaffinity="2" group="3"/>'
             f'<geom name="{prefix}_cabin" type="box" size="1.2 0.8 0.3" pos="-0.2 0 1.25" mass="1" '
             f'rgba="0 0 0 0" contype="2" conaffinity="2" group="3"/>'
@@ -119,6 +131,8 @@ class EgoCar:
         self.torque_act = {w: model.actuator(f"{prefix}_{w}_torque").id for w in ("fl", "fr", "rl", "rr")}
         self.spin_dof = {w: model.jnt_dofadr[model.joint(f"{prefix}_{w}_spin").id] for w in ("fl", "fr", "rl", "rr")}
         self.steer_qpos = [model.jnt_qposadr[model.joint(f"{prefix}_{w}_steer").id] for w in ("fl", "fr")]
+        self.susp_qpos = [model.jnt_qposadr[model.joint(f"{prefix}_{w}_susp").id] for w in ("fl", "fr", "rl", "rr")]
+        self.susp_dof = [model.jnt_dofadr[model.joint(f"{prefix}_{w}_susp").id] for w in ("fl", "fr", "rl", "rr")]
         self.tyres = [model.geom(f"{prefix}_{w}_tyre").id for w in ("fl", "fr", "rl", "rr")]
         self.chassis = [model.geom(f"{prefix}_chassis").id, model.geom(f"{prefix}_cabin").id]
         self.reset_controls()
@@ -157,6 +171,9 @@ class EgoCar:
             self.d.qvel[i] = speed / WHEEL_R
         for q in self.steer_qpos:
             self.d.qpos[q] = 0.0
+        for q, i in zip(self.susp_qpos, self.susp_dof):  # static ride height
+            self.d.qpos[q] = 0.0
+            self.d.qvel[i] = 0.0
         self.reset_controls()
         self._last_v = speed
 
@@ -235,10 +252,11 @@ class EgoCar:
     def _traction_control(self, omega: dict, drive: float) -> dict:
         """Brake a driven wheel that spins, as the traction control of any modern car does.
 
-        The rear wheels share the drive like an open differential: the car is rigid, so where the
-        ground twists it rests on three wheels, and a rear wheel that has lost its load spins up,
-        takes the engine to the rev limiter and leaves the car stalled (or rolling back) on a wet
-        hill. Braking the spinning wheel lets the drive reach the wheel that has grip."""
+        The rear wheels share the drive like an open differential. A rear wheel that has lost most
+        of its load (twisted ground beyond the suspension travel, a crest, a kerb) spins up, takes
+        the engine to the rev limiter and leaves the car stalled (or rolling back) on a wet hill.
+        Braking the spinning wheel keeps the engine in its working range, so the wheel with grip
+        keeps its half of the drive."""
         d, dof = self.d, self.root_dof
         fx, fy = d.xmat[self.body][0], d.xmat[self.body][3]  # heading (body x axis) in the world
         v = d.qvel[dof] * fx + d.qvel[dof + 1] * fy

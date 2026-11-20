@@ -332,12 +332,13 @@ physics.
 | | |
 |---|---|
 | Body | 1.3 t chassis, four tyres with contact physics, rear-wheel drive |
+| Suspension | a spring and damper at each wheel (1.7 Hz, 10 cm of travel each way); a rigid car rests on three of its four wheels wherever the ground twists, and on the hilly test cities one tyre carried no load in 50-75% of the autopilot's steps (with springs: under 1%), so grip, braking and hill starts depended on which wheel it was |
 | Powertrain | engine torque curve peaking at 330 N m, 5-speed gearbox + reverse + neutral, final drive 3.9 |
 | Steering | Ackermann geometry, rate-limited |
 | Measured | 0-100 km/h in 10.7 s, 50-0 km/h in 10.6 m, slows on a 12% grade |
 | Timing | control at 10 Hz (`dt = 0.1 s`), physics at 500 Hz (50 substeps) |
 | Grip | road friction follows the weather (rain 0.65, fog 0.85, night 0.95), set on the tyres and the road together |
-| Traction control | a driven wheel spinning more than 0.5 m/s faster than the ground is braked, so the drive reaches the wheel with grip (the rigid car rests on three wheels where hilly ground twists; without it, a wet hill start could spin the unloaded wheel to the rev limiter and roll back) |
+| Traction control | a driven wheel spinning more than 0.5 m/s faster than the ground is braked, so a wheel that loses its load (a crest, a kerb) cannot spin the engine to the rev limiter and leave the car rolling back down a wet hill |
 
 ### Observation
 
