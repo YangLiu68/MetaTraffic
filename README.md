@@ -500,14 +500,15 @@ scenario an agent can learn from cameras alone:
   episode`), so any agent can be compared on identical routes. Metrics: arrival rate, route
   completion (1 - remaining / initial route length), distance, speed, and every infraction per
   kilometre. Reference on the standard protocol (cities 6 and 2, 5 routes each of 300-800 m,
-  150 s limit): the privileged autopilot completes 75% of the route on average with zero
+  150 s limit): the privileged autopilot completes 82% of the route on average with zero
   collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
   deep-water entries, drowned engines, seconds spent blocking and the delay caused to others;
-  on it the autopilot completes 75% of the route (2 of 10 routes to the end) with no fountain
-  hit, no deep-water entry, no wading-speed violation and under 1 s of blocking per route
-  (both measured at commit 251ad76, with the 30 m look-ahead).
+  on it the autopilot completes 83% of the route (3 of 10 routes to the end) with no collision,
+  fountain hit, deep-water entry or wading-speed violation and no blocking.
   `--scenario rain` makes every route rainy without forcing a flood onto it, to separate what
-  the rain costs from what the water costs.
+  the rain costs from what the water costs; the autopilot completes 79% there. Every route it
+  leaves unfinished runs out of time; none ends early in a mistake (all three measured at commit
+  7406127, sprung wheels and the 30 m look-ahead).
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
   `--policy` it replays any evaluation route with an agent checkpoint instead of the autopilot.
 
