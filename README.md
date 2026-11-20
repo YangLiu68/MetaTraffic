@@ -469,9 +469,12 @@ scenario an agent can learn from cameras alone:
 * **What is rewarded**: going around fountains and through the shallowest lane at wading speed,
   and not stopping where others need to pass (`blocking`, above).
 * **Teacher**: the autopilot weighs every lane of the street for closures (works, fountains,
-  deep water) and water depth over the next 75 m, and for closures over the whole stretch of
-  water ahead (a fountain 50 m into the flood must not lure it into a lane it would have to
-  leave again in the water), changes one lane at a time toward the best, spreading each change
+  deep water) and water depth over the next 30 m, about as far as the 160x96 cameras make a
+  fountain out. An earlier version looked 75 m ahead and changed lanes for fountains that were
+  one or two white pixels away; agents imitating it saw it change lanes for no visible reason,
+  learned to ignore it, drove straight on and stopped in front of the fountain (in 7 of 10
+  held-out flood routes), much like the robotaxi in the video. A teacher must act only on what
+  its camera-only student can see. It changes one lane at a time toward the best, spreading each change
   over 15-20 m even when pulling away from a standstill (at the short look-ahead of a slow car
   it would steer at nearly full lock and counter-steer at once; an agent imitating that copies
   the lock, misses the counter-steer and turns off the road), takes its speed from the lane it
@@ -496,12 +499,12 @@ scenario an agent can learn from cameras alone:
   episode`), so any agent can be compared on identical routes. Metrics: arrival rate, route
   completion (1 - remaining / initial route length), distance, speed, and every infraction per
   kilometre. Reference on the standard protocol (cities 6 and 2, 5 routes each of 300-800 m,
-  150 s limit): the privileged autopilot completes 70% of the route on average with zero
+  150 s limit): the privileged autopilot completes 75% of the route on average with zero
   collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
   deep-water entries, drowned engines, seconds spent blocking and the delay caused to others;
-  on it the autopilot completes 78% of the route (3 of 10 routes to the end) with no fountain
+  on it the autopilot completes 75% of the route (2 of 10 routes to the end) with no fountain
   hit, no deep-water entry, no wading-speed violation and under 1 s of blocking per route
-  (measured at commit a65c5b5, before traction control and the gentler lane changes).
+  (both measured at commit 251ad76, with the 30 m look-ahead).
   `--scenario rain` makes every route rainy without forcing a flood onto it, to separate what
   the rain costs from what the water costs.
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
