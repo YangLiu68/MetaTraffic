@@ -10,7 +10,7 @@
   time, so episodes do not all end in the policy's first mistake.
 
 Each episode is one ``.npz``: JPEG bytes of every camera frame (flattened + offsets), state,
-command, expert controls and gear, and per-step metadata.
+command, expert controls, gear and target speed (m/s, see ``control.py``), and per-step metadata.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
     obs, info = env.reset(seed=seed)
     if policy is not None and hasattr(policy, "reset"):
         policy.reset()
-    frames, states, commands, controls, gears, meta, by_policy = [], [], [], [], [], [], []
+    frames, states, commands, controls, gears, speeds, meta, by_policy = [], [], [], [], [], [], [], []
     reason = None
     expert_turn = policy is None or rng.random() < beta
     for _ in range(max_steps):
@@ -56,6 +56,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         commands.append(obs["command"])
         controls.append(label["control"])
         gears.append(label["gear"])
+        speeds.append(label["speed"])
         obs, r, term, trunc, info = env.step(act)
         meta.append((r, env.car.state().speed))
         if term or trunc:
@@ -67,6 +68,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         "jpeg": np.frombuffer(b"".join(flat), np.uint8), "offsets": offsets, "n_cams": len(env.cameras),
         "state": np.array(states, np.float32), "command": np.array(commands, np.float32),
         "control": np.array(controls, np.float32), "gear": np.array(gears, np.int64),
+        "speed": np.array(speeds, np.float32),
         "reward": np.array([m[0] for m in meta], np.float32), "reason": str(reason),
         "by_policy": np.array(by_policy, bool),
         "weather": env.weather, "infractions": json.dumps(info["privileged"]["infractions"]),

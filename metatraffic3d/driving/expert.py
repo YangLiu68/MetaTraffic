@@ -29,6 +29,7 @@ from ..backends.mujoco.vehicle import GEARS, STEER_MAX, WHEEL_BASE, EgoState, au
 from ..geometry import Polyline, offset_points
 from ..traffic.flood import GEYSER_RADIUS, box_distance
 from ..traffic.sim import LANE
+from .control import LOOK, SpeedControl
 from .ego import EgoTracker
 
 SEE = 30.0  # m: closures and water this far ahead decide the lane (what the cameras can make out)
@@ -43,7 +44,8 @@ class ExpertDriver:
         self.reset()
 
     def reset(self) -> None:
-        self.integral = 0.0
+        self.cruise = SpeedControl()
+        self.v_ref = 0.0
         self.gear = "1"
         self.lc_lane: int | None = None
         self.lc_blocked: tuple[int, float] | None = None  # (lane, s) it needs but has no gap in
@@ -115,7 +117,7 @@ class ExpertDriver:
                 a_adv = float(np.clip(min(a_new, a_cur), -8.0, 2.5))
                 limit = min(limit, sim.flood.limit(self.lc_lane, s_new, length=v.length))
         cmd, dist = self.tr.command()
-        v_ref = float(np.clip(st.speed + a_adv * 0.6, 0.0, limit))
+        v_ref = float(np.clip(st.speed + a_adv * LOOK, 0.0, limit))
         if self.lc_blocked is not None:
             # the lane it needs has no gap: drop back behind the car(s) there instead of keeping
             # pace beside them until the turn is missed (never below a crawl: no blocking stop)
@@ -127,17 +129,8 @@ class ExpertDriver:
             v_ref = 0.0
         if cmd in ("left", "right", "uturn") and dist < 25:
             v_ref = min(v_ref, 6.0)
-        err = v_ref - st.speed
-        grade = 9.81 * math.sin(-st.pitch)  # uphill needs more throttle
-        if v_ref < 0.2 and st.speed < 0.6:
-            self.integral = 0.0
-            return 0.0, 0.45  # hold at standstill
-        if err < -0.4 or a_adv < -1.5:
-            self.integral = 0.0
-            return 0.0, float(np.clip(-a_adv / 7.0 + max(-err, 0.0) * 0.15, 0.05, 1.0))
-        self.integral = float(np.clip(self.integral + err * dt, -3.0, 3.0))
-        throttle = 0.12 * err + 0.05 * self.integral + 0.03 * grade + 0.04 * v_ref / 10.0
-        return float(np.clip(throttle, 0.0, 1.0)), 0.0
+        self.v_ref = v_ref  # what an agent that sets a target speed learns to predict
+        return self.cruise(v_ref, st.speed, st.pitch, dt, accel=a_adv)
 
     def _fountain_ahead(self, st: EgoState) -> bool:
         """Would the car touch a manhole fountain within the next second or so on its heading?"""

@@ -110,3 +110,50 @@ def test_rl_explores_around_the_run_time_action_with_one_pedal():
     ctl = np.array([to_control(x) for x in d.sample((2000,))[:, 0].numpy()])
     assert not ((ctl[:, 1] > 0) & (ctl[:, 2] > 0)).any()  # never both pedals
     assert (ctl[:, 2] > 0).mean() < 0.01  # noise (almost) never taps a brake whose mean is near 0
+
+
+def test_target_speed_head_and_checkpoints_from_before_it():
+    from metatraffic3d.driving.transformer import load_weights
+
+    m = make_driveformer(n_cams=2, feat_dim=16)
+    m(torch.randn(3, HIST, 2, 15, 16), torch.zeros(3, HIST), torch.zeros(3, HIST, 12), torch.zeros(3, 7))
+    assert m.last_speed.shape == (3,)
+    m.last_speed.sum().backward()
+    assert m.speed_head.weight.grad is not None
+    old = {k: v for k, v in m.state_dict().items() if not k.startswith("speed_head")}
+    fresh = make_driveformer(n_cams=2, feat_dim=16)
+    load_weights(fresh, old)  # an older checkpoint loads; only the new head starts untrained
+    assert torch.equal(fresh.act_head.weight, m.act_head.weight)
+    with pytest.raises(AssertionError):
+        load_weights(fresh, {k: v for k, v in old.items() if not k.startswith("act_head")})
+
+
+def test_cruise_control_is_the_autopilots_and_keeps_pushing_from_a_standstill():
+    from metatraffic3d.driving.control import SpeedControl, SpeedDriver
+
+    def old_expert(state, v_ref, speed, pitch, a_adv, dt=0.1):  # the autopilot's pedals before control.py
+        err = v_ref - speed
+        grade = 9.81 * np.sin(-pitch)
+        if v_ref < 0.2 and speed < 0.6:
+            state[0] = 0.0
+            return 0.0, 0.45
+        if err < -0.4 or a_adv < -1.5:
+            state[0] = 0.0
+            return 0.0, float(np.clip(-a_adv / 7.0 + max(-err, 0.0) * 0.15, 0.05, 1.0))
+        state[0] = float(np.clip(state[0] + err * dt, -3.0, 3.0))
+        return float(np.clip(0.12 * err + 0.05 * state[0] + 0.03 * grade + 0.04 * v_ref / 10.0, 0.0, 1.0)), 0.0
+
+    rng = np.random.default_rng(0)
+    ctl, ref = SpeedControl(), [0.0]
+    for _ in range(500):
+        v_ref, speed, pitch, a = rng.uniform(0, 15), rng.uniform(0, 15), rng.uniform(-0.1, 0.1), rng.uniform(-8, 2.5)
+        assert ctl(v_ref, speed, pitch, 0.1, accel=a) == pytest.approx(old_expert(ref, v_ref, speed, pitch, a))
+    # an agent that asks for 3 m/s while standing on a slope gets more throttle every step until it moves
+    ctl.reset()
+    pushes = [ctl(3.0, 0.0, -0.07, 0.1)[0] for _ in range(10)]  # (until the integral is full)
+    assert all(b > a for a, b in zip(pushes, pushes[1:]))
+    assert ctl(0.0, 5.0, 0.0, 0.1)[1] > 0.5  # asking for a stop at speed brakes hard
+    drv, state = SpeedDriver(), np.zeros(12, np.float32)
+    state[0], state[4] = 8.0 / 15.0, 1.0  # 8 m/s in first gear (index 2 of R N 1-5 is state[4])
+    throttle, brake, gear = drv(8.0, state)
+    assert gear == 3 and brake == 0.0  # the gearbox shifts up to second

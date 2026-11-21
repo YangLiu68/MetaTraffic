@@ -34,7 +34,7 @@ from ..world import build_world
 from .env import DrivingEnv
 from .jpeg import roundtrip
 from .policy import bc_loss, device
-from .transformer import HIST, PCA, STRIDE, SpatialEncoder, history_index, make_driveformer
+from .transformer import HIST, PCA, STRIDE, SpatialEncoder, history_index, load_weights, make_driveformer
 
 
 def action_dist(mean, log_std):
@@ -99,7 +99,7 @@ def main(argv=None) -> None:
     ck = torch.load(a.init, map_location="cpu", weights_only=False)
     assert ck.get("arch") == "transformer", "RL fine-tuning expects a DriveFormer checkpoint"
     model = make_driveformer(ck["n_cams"], feat_dim=ck.get("feat_dim", 512)).to(dev)
-    model.load_state_dict(ck["model"])
+    load_weights(model, ck["model"])
     with torch.no_grad():
         model.log_std.fill_(math.log(a.init_std))
     enc = SpatialEncoder(dev)

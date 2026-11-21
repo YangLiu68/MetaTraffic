@@ -266,7 +266,8 @@ class DrivingEnv:
             return self._expert_cache[1]
         st = self.car.state(self.dt)
         steer, throttle, brake, gear = self.expert.act(st, self.dt)
-        act = {"control": np.array([steer, throttle, brake], np.float32), "gear": gear}
+        # "speed": the target speed behind the pedals (see control.py), a label for agents that set one
+        act = {"control": np.array([steer, throttle, brake], np.float32), "gear": gear, "speed": self.expert.v_ref}
         self._expert_cache = (self._steps, act)
         return act
 

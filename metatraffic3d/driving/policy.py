@@ -179,18 +179,24 @@ class PolicyRunner:
         return {"control": pick_one_pedal(m) if self.one_pedal else m, "gear": int(gear_logits[0].argmax().item())}
 
 
-def load_policy(path: str, one_pedal: bool = True):
-    """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``."""
+def load_policy(path: str, one_pedal: bool = True, drive: str = "auto"):
+    """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
+
+    ``drive``: "speed" sets a target speed and leaves pedals and gear to cruise control
+    (``control.py``), "pedals" uses the pedal and gear outputs, "auto" (default) the first when
+    the checkpoint was trained on target-speed labels."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    from .transformer import PCA, SpatialEncoder, TransformerRunner, make_driveformer
+    from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer
 
     pca = PCA(ck["pca_mean"], ck["pca_comp"]) if "pca_comp" in ck else None
     feat_dim = ck.get("feat_dim", FEAT)
     if ck.get("arch") == "transformer":
         model = make_driveformer(ck["n_cams"], feat_dim=feat_dim)
-        model.load_state_dict(ck["model"])
-        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal)
+        load_weights(model, ck["model"])
+        speed = drive == "speed" or (drive == "auto" and bool(ck.get("speed")))
+        assert not speed or ck.get("speed"), f"{path} has no trained target-speed head"
+        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=speed)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)
