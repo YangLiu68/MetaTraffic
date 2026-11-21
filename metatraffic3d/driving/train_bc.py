@@ -14,7 +14,8 @@
    through cruise control (``control.py``). Recordings with the junction-control label train an
    auxiliary head on what the next junction asks for (none / green / yellow / red / stop), and
    ``--detail`` adds their lamp-colour detail (``transformer.colour_tokens``) to the image
-   tokens: small traffic lights that the frozen ResNet features do not keep.
+   tokens: small traffic lights that the frozen ResNet features do not keep. Older recordings
+   have no lamp colours (zeros); ``--detail-weight`` draws the ones that do more often.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -157,6 +158,8 @@ def main(argv=None) -> None:
                     help="weight of the auxiliary loss: what the next junction asks for (light colour / stop)")
     ap.add_argument("--speed-target", choices=["accel", "speed"], default="accel",
                     help="what the speed-target output learns (see transformer.target_output)")
+    ap.add_argument("--detail-weight", type=float, default=1.0,
+                    help="with --detail: draw steps of recordings that have lamp colours this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -271,10 +274,20 @@ def main(argv=None) -> None:
         return loss, m
 
     vidx = np.sort(np.random.default_rng(1).permutation(len(va.items))[:6000])  # fixed spread-out val subset
+    pick = None
+    if a.detail and a.detail_weight != 1.0:
+        coloured = np.array(["det" in ep for ep in tr.eps])[tr.items[:, 0]]
+        w = np.where(coloured, a.detail_weight, 1.0)
+        pick = w / w.sum()
+        print(f"recordings with lamp colours: {coloured.mean():.1%} of the steps, "
+              f"{(w * coloured).sum() / w.sum():.1%} of the draws", flush=True)
     log, best = [], (1e9, None)
     for epoch in range(a.epochs):
         model.train()
-        perm = rng.permutation(len(tr.items))[: steps_per_epoch * a.batch]
+        if pick is None:
+            perm = rng.permutation(len(tr.items))[: steps_per_epoch * a.batch]
+        else:  # weighted draw (with replacement) toward the recordings with lamp colours
+            perm = rng.choice(len(tr.items), size=steps_per_epoch * a.batch, p=pick)
         tot = 0.0
         for i in range(steps_per_epoch):
             loss, _ = run(tr.batch(tr.items[perm[i * a.batch:(i + 1) * a.batch]], a.arch), True)
