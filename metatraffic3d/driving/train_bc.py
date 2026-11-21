@@ -9,8 +9,9 @@
    the copycat problem of cloning from histories: rare decisions (gear changes, braking,
    pulling away) are up-weighted and half the samples hide their past states (past motion
    dropout, as in Waymo's ChauffeurNet). Recordings that carry the autopilot's target speed
-   (``collect`` stores it) also train the target-speed output; a model trained on them drives
-   with it through cruise control (``control.py``).
+   (``collect`` stores it) also train the speed-target output (by default the acceleration the
+   target asks for: ``transformer.target_output``); a model trained on them drives with it
+   through cruise control (``control.py``).
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -28,7 +29,7 @@ import time
 import numpy as np
 
 from .jpeg import decode
-from .transformer import FEAT, HORIZON, N_TOK, SPEED_SCALE, history_index
+from .transformer import FEAT, HORIZON, N_TOK, history_index, target_output
 
 
 def peak_memory_gb() -> float:
@@ -137,7 +138,9 @@ def main(argv=None) -> None:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--val", type=float, default=0.15)
     ap.add_argument("--chunk-weight", type=float, default=0.5)
-    ap.add_argument("--speed-weight", type=float, default=2.0, help="weight of the target-speed loss")
+    ap.add_argument("--speed-weight", type=float, default=2.0, help="weight of the speed-target loss")
+    ap.add_argument("--speed-target", choices=["accel", "speed"], default="accel",
+                    help="what the speed-target output learns (see transformer.target_output)")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -232,13 +235,14 @@ def main(argv=None) -> None:
             m["chunk_l1"] = float(lc)
             loss = loss + a.chunk_weight * lc
             known = torch.isfinite(tt["speed"])
-            if known.any():  # target speed, where the recording has it (pulling away and braking count more)
-                err = (model.last_speed - torch.nan_to_num(tt["speed"]) / SPEED_SCALE).abs()
+            if known.any():  # speed target, where the recording has it (pulling away and braking count more)
+                label = target_output(torch.nan_to_num(tt["speed"]), now[:, 0] * 15.0, a.speed_target)
+                err = (model.last_speed - label).abs()
                 w = known.float() * (w_ctl if w_ctl is not None else 1.0)
                 loss = loss + a.speed_weight * (err * w).sum() / known.sum()
                 if not train:
                     m["n_speed"] = float(known.sum())
-                    m["err_speed"] = float((err * known.float()).sum()) * SPEED_SCALE
+                    m["err_speed"] = float((err * known.float()).sum())
         return loss, m
 
     vidx = np.sort(np.random.default_rng(1).permutation(len(va.items))[:6000])  # fixed spread-out val subset
@@ -269,7 +273,7 @@ def main(argv=None) -> None:
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
                "brake_moving_l1": counts["err_brake"] / max(counts["n_brake"], 1.0),
-               "speed_l1_ms": counts["err_speed"] / max(counts["n_speed"], 1.0), "n_speed": int(counts["n_speed"]),
+               "target_l1": counts["err_speed"] / max(counts["n_speed"], 1.0), "n_speed": int(counts["n_speed"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
             torch.mps.empty_cache()
@@ -282,6 +286,7 @@ def main(argv=None) -> None:
         torch.save({"arch": a.arch, "model": best[1], "n_cams": n_cams, "pretrained": True, "log": log,
                     "feat_dim": a.pca, "pca_mean": pca.mean, "pca_comp": pca.comp, "pca_explained": pca.explained,
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
+                    "target": a.speed_target,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

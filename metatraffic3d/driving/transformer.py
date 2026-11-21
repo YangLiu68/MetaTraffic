@@ -16,9 +16,9 @@ available frame with its true, smaller age), plus camera, image-position and tok
 embeddings. A pre-norm transformer encoder mixes everything; the query tokens read out
 
 * the action now: steer (tanh), throttle and brake (sigmoid), gear logits (R N 1-5), and the
-  target speed (m/s / 10) behind the pedals; a checkpoint trained on target-speed labels drives
-  with it through the autopilot's cruise control and gearbox (``control.py``) and uses the
-  pedal and gear outputs only as auxiliary targets;
+  speed target behind the pedals (``target_output``); a checkpoint trained on speed targets
+  drives with it through the autopilot's cruise control and gearbox (``control.py``) and uses
+  the pedal and gear outputs only as auxiliary targets;
 * a chunk of the next ``HORIZON`` controls (1 s) - an auxiliary, trajectory-like target that
   makes the policy plan ahead and keeps successive actions consistent;
 * a value estimate for RL fine-tuning.
@@ -37,7 +37,8 @@ GRID = (3, 5)  # ResNet-18 layer4 grid for 96 x 160 images
 N_TOK = GRID[0] * GRID[1]
 FEAT = 512
 DT = 0.1
-SPEED_SCALE = 10.0  # m/s per unit of the target-speed output
+SPEED_SCALE = 10.0  # m/s per unit of the speed-target output when it is a target speed
+ACCEL_SCALE = 2.0  # m/s^2 per unit when it is a target acceleration
 NEW_HEADS = ("speed_head.weight", "speed_head.bias")  # missing from checkpoints older than the speed head
 
 
@@ -137,12 +138,34 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             raw = out[:, :3]
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
             mean = torch.stack([torch.tanh(raw[:, 0]), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
-            self.last_speed = self.speed_head(qa).squeeze(-1)  # target speed / SPEED_SCALE
+            self.last_speed = self.speed_head(qa).squeeze(-1)  # speed target (see target_output)
             ch = self.chunk_head(qc).view(b, HORIZON, 3)
             chunk = torch.stack([torch.tanh(ch[..., 0]), torch.sigmoid(ch[..., 1]), torch.sigmoid(ch[..., 2])], dim=-1)
             return mean, out[:, 3:], chunk, self.value_head(qv).squeeze(-1)
 
     return DriveFormer()
+
+
+def target_output(v_ref, speed, target: str = "accel"):
+    """What the speed-target output learns from the autopilot's target speed ``v_ref`` (tensors).
+
+    "accel": the acceleration the target asks for, (v_ref - speed) / LOOK. "speed": the target
+    speed itself, which is nearly the current speed on almost every step: a model trained on it
+    copies its speedometer (it never slows for a red light, and once stopped it stays stopped)."""
+    from .control import LOOK
+
+    if target == "speed":
+        return v_ref / SPEED_SCALE
+    return ((v_ref - speed) / LOOK).clamp(-8.0, 2.5) / ACCEL_SCALE
+
+
+def target_speed(out: float, speed: float, target: str = "accel") -> float:
+    """The target speed (m/s) for cruise control from the speed-target output (inverse of ``target_output``)."""
+    from .control import LOOK
+
+    if target == "speed":
+        return max(out * SPEED_SCALE, 0.0)
+    return max(speed + LOOK * out * ACCEL_SCALE, 0.0)
 
 
 def load_weights(model, state: dict) -> None:
@@ -190,7 +213,7 @@ class TransformerRunner:
     """Callable policy for the env with its own frame history (call ``reset()`` per episode)."""
 
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
-                 one_pedal: bool = True, speed: bool = False) -> None:  # fmt: skip
+                 one_pedal: bool = True, speed: str | None = None) -> None:  # fmt: skip
         from .control import SpeedDriver
 
         self.model = model.to(encoder.dev).eval()
@@ -198,7 +221,7 @@ class TransformerRunner:
         self.pca = pca
         self.jpeg = jpeg  # training frames were JPEG-compressed; match that at run time
         self.one_pedal = one_pedal  # keep only the larger pedal (policy.pick_one_pedal)
-        self.speed = speed  # drive with the target speed through cruise control (control.py)
+        self.speed = speed  # "accel" / "speed": drive with the speed target through cruise control (control.py)
         self.cruise = SpeedDriver(DT)
         self.reset()
 
@@ -232,7 +255,7 @@ class TransformerRunner:
 
         ctl = mean[0].cpu().numpy().astype(np.float32)
         if self.speed:
-            self.v_ref = max(float(self.model.last_speed[0]) * SPEED_SCALE, 0.0)
+            self.v_ref = target_speed(float(self.model.last_speed[0]), float(obs["state"][0]) * 15.0, self.speed)
             throttle, brake, gear = self.cruise(self.v_ref, obs["state"])
             return {"control": np.array([ctl[0], throttle, brake], np.float32), "gear": gear}
         return {"control": pick_one_pedal(ctl) if self.one_pedal else ctl, "gear": int(gl[0].argmax().item())}

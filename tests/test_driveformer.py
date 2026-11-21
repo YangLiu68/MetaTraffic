@@ -157,3 +157,18 @@ def test_cruise_control_is_the_autopilots_and_keeps_pushing_from_a_standstill():
     state[0], state[4] = 8.0 / 15.0, 1.0  # 8 m/s in first gear (index 2 of R N 1-5 is state[4])
     throttle, brake, gear = drv(8.0, state)
     assert gear == 3 and brake == 0.0  # the gearbox shifts up to second
+
+
+def test_speed_target_round_trip_and_why_it_is_an_acceleration():
+    from metatraffic3d.driving.transformer import target_output, target_speed
+
+    speed = torch.tensor([0.0, 2.0, 8.5, 12.0, 6.0])
+    v_ref = torch.tensor([0.0, 3.0, 8.0, 12.0, 2.0])  # hold, pull away, ease off, cruise, brake
+    for target in ("accel", "speed"):
+        out = target_output(v_ref, speed, target)
+        back = [target_speed(float(o), float(v), target) for o, v in zip(out, speed)]
+        assert back == pytest.approx(v_ref.tolist(), abs=1e-5)
+    # copying the speedometer is almost right as a target speed and plainly wrong as an acceleration
+    copy = target_output(speed, speed, "speed")
+    assert float((copy - target_output(v_ref, speed, "speed")).abs().mean()) * 10.0 < 1.5  # m/s
+    assert float(target_output(v_ref, speed, "accel")[4]) * 2.0 < -6.0  # the braking it must see
