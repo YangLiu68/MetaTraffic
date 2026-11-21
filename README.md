@@ -72,7 +72,7 @@ reproducible from seeds, which makes held-out evaluation on unseen cities a one-
 |---|---|
 | **Seeded cities** | One seed fixes the whole city. A sampled *profile* gives every city its own character (terrain, water, district mix, traffic and pedestrian density, highway); any factor can be pinned. A typical city covers about 3.5 x 2.2 km with ~125 km of roads. |
 | **Lane-level road network** | 8-lane arterials with medians, turn bays and dual left-turn lanes; 4-lane side streets with kerb parking; ~3,000 driving lanes, ~7,600 junction turn paths with conflict sets and ~26,000 parking spots per city. |
-| **Junction control** | Fixed-time traffic lights (with yellow and all-red), two-way and all-way stops, signal outages. |
+| **Junction control** | Fixed-time traffic lights (with yellow and all-red), two-way and all-way stops, signal outages. As the US MUTCD asks, each signalled approach has a near-side head and (where the far corner has room, 95% of approaches) a far-side head across the junction, so a car waiting at the stop line still sees its own light; the flat lenses sit under visors, so a light shows its colour only to the approach it controls. |
 | **Microsimulation** | IDM car-following, an intersection manager, discretionary and mandatory lane changes, kerb parking, congestion-aware routing, 14 vehicle types, pedestrians who cross on zebras and sometimes jaywalk. |
 | **Incidents and weather** | Construction zones and closures, breakdowns, crashes, emergency vehicles, red-light runners, aggressive cut-ins, double parking; clear, overcast, dusk, night, rain (lower road friction) and fog; in rain, flooded streets with deep lanes and manhole fountains. |
 | **Physical ego car** | MuJoCo multibody car with an engine torque curve, 5-speed gearbox and reverse, brakes, rate-limited Ackermann steering and four tyre contacts; it climbs and descends real terrain. |
@@ -277,7 +277,7 @@ A typical city (seed 4, as built by `python -m metatraffic3d build --seed 4`):
 | Graph | 702 junctions, 1,235 road segments |
 | Lanes | 2,994 driving lanes, 2,294 parking lanes, 7,625 junction turn paths |
 | Parking | 26,278 kerb spots |
-| Structures | 7 bridges, 710 signal heads, 4,597 street props |
+| Structures | 7 bridges, 1,371 signal heads (710 signalled approaches), 4,597 street props |
 | Build time | 5.6 s (9.0 s for a hilly city), single core |
 
 ---
