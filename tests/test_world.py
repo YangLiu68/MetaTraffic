@@ -48,6 +48,33 @@ def test_districts_buildings_and_junction_control(small_world):
     assert {"road", "sidewalk", "marking", "building", "ground"} <= groups
 
 
+def test_every_signalled_approach_sees_its_own_light_ahead(small_world):
+    """Near-side head by the stop line plus a far-side head across the junction (US MUTCD), both
+    facing the approach; the lenses face it too, so no colour shows to the side."""
+    import math
+
+    w, net = small_world, small_world.net
+    heads: dict[int, list] = {}
+    for sh in w.signals:
+        heads.setdefault(sh.de_in, []).append(sh)
+    assert heads
+    two = 0
+    for de_id, hs in heads.items():
+        de = net.dedges[de_id]
+        x, y, h = de.center.pose_at(max(de.s1 - 1.0, 0.0))
+        assert 1 <= len(hs) <= 2
+        ahead = []
+        for sh in hs:
+            assert abs((sh.yaw - (h + math.pi) + math.pi) % (2 * math.pi) - math.pi) < 1e-6  # faces the traffic
+            lx, ly, _ = sh.lamps[0]
+            ahead.append((lx - x) * math.cos(h) + (ly - y) * math.sin(h))
+        assert min(ahead) < 2.0  # the near-side head stands by the stop line
+        if len(hs) == 2:
+            two += 1
+            assert max(ahead) > 6.0  # the far-side one across the junction
+    assert two >= 0.6 * len(heads)
+
+
 def test_physics_ground_reaches_past_the_map_edge(tmp_path):
     # roads run along the map edge; a car that strays a few metres past it must not fall through
     import pytest

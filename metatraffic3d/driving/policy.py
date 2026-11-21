@@ -179,12 +179,13 @@ class PolicyRunner:
         return {"control": pick_one_pedal(m) if self.one_pedal else m, "gear": int(gear_logits[0].argmax().item())}
 
 
-def load_policy(path: str, one_pedal: bool = True, drive: str = "auto"):
+def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap: float = 0.0):
     """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
 
     ``drive``: "speed" sets a speed target and leaves pedals and gear to cruise control
     (``control.py``), "pedals" uses the pedal and gear outputs, "auto" (default) the first when
-    the checkpoint was trained on speed targets."""
+    the checkpoint was trained on speed targets. ``turn_cap`` (m/s, speed mode only): the
+    autopilot's hand-written cap on the target speed near a turn (``transformer.turn_capped``)."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
     from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer
@@ -192,12 +193,12 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto"):
     pca = PCA(ck["pca_mean"], ck["pca_comp"]) if "pca_comp" in ck else None
     feat_dim = ck.get("feat_dim", FEAT)
     if ck.get("arch") == "transformer":
-        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim)
+        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim, detail_dim=ck.get("detail", 0))
         load_weights(model, ck["model"])
         speed = drive == "speed" or (drive == "auto" and bool(ck.get("speed")))
         assert not speed or ck.get("speed"), f"{path} has no trained speed-target head"
         target = (ck.get("target") or "speed") if speed else None  # (the first speed-mode checkpoints had no "target")
-        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target)
+        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target, turn_cap=turn_cap)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)

@@ -37,6 +37,8 @@ def test_driving_env_expert_drives(small_world, tmp_path):
     assert obs["images"].shape == (4, 64, 96, 3) and obs["images"].dtype == np.uint8
     start = env._prev_remaining
     for _ in range(300):
+        code, dist = env.control_ahead()  # what the next junction asks for: a perception label
+        assert 0 <= code < 5 and 0.0 <= dist <= 40.0
         obs, r, term, trunc, info = env.step(env.expert_action())
         if term or trunc:
             break

@@ -117,12 +117,12 @@ def test_target_speed_head_and_checkpoints_from_before_it():
 
     m = make_driveformer(n_cams=2, feat_dim=16)
     m(torch.randn(3, HIST, 2, 15, 16), torch.zeros(3, HIST), torch.zeros(3, HIST, 12), torch.zeros(3, 7))
-    assert m.last_speed.shape == (3,)
-    m.last_speed.sum().backward()
-    assert m.speed_head.weight.grad is not None
-    old = {k: v for k, v in m.state_dict().items() if not k.startswith("speed_head")}
+    assert m.last_speed.shape == (3,) and m.last_ctl.shape == (3, 5)
+    (m.last_speed.sum() + m.last_ctl.sum()).backward()
+    assert m.speed_head.weight.grad is not None and m.ctl_head.weight.grad is not None
+    old = {k: v for k, v in m.state_dict().items() if not k.startswith(("speed_head", "ctl_head"))}
     fresh = make_driveformer(n_cams=2, feat_dim=16)
-    load_weights(fresh, old)  # an older checkpoint loads; only the new head starts untrained
+    load_weights(fresh, old)  # an older checkpoint loads; only the new heads start untrained
     assert torch.equal(fresh.act_head.weight, m.act_head.weight)
     with pytest.raises(AssertionError):
         load_weights(fresh, {k: v for k, v in old.items() if not k.startswith("act_head")})
@@ -172,3 +172,45 @@ def test_speed_target_round_trip_and_why_it_is_an_acceleration():
     copy = target_output(speed, speed, "speed")
     assert float((copy - target_output(v_ref, speed, "speed")).abs().mean()) * 10.0 < 1.5  # m/s
     assert float(target_output(v_ref, speed, "accel")[4]) * 2.0 < -6.0  # the braking it must see
+
+
+def test_detail_tokens_start_silent_and_learn():
+    """A warm start that adds detail tokens drives exactly as before until training moves them."""
+    from metatraffic3d.driving.transformer import load_weights
+
+    torch.manual_seed(0)
+    old = make_driveformer(n_cams=2, feat_dim=16).eval()
+    new = make_driveformer(n_cams=2, feat_dim=16, detail_dim=8).eval()
+    load_weights(new, old.state_dict())
+    x = (torch.randn(3, HIST, 2, 15, 16), torch.zeros(3, HIST), torch.randn(3, HIST, 12), torch.randn(3, 7))
+    det = torch.rand(3, HIST, 2, 15, 8)
+    assert torch.allclose(old(*x)[0], new(*x, det)[0], atol=1e-6)
+    new.train()
+    new(*x, det)[0].sum().backward()
+    assert new.det_proj.weight.grad.abs().sum() > 0
+
+
+def test_turn_cap_reads_the_route_command():
+    from metatraffic3d.driving.transformer import turn_capped
+
+    cmd = np.zeros(7, np.float32)
+    cmd[1], cmd[6] = 1.0, 0.18  # left in 18 m
+    assert turn_capped(12.0, cmd, 6.0) == 6.0 and turn_capped(4.0, cmd, 6.0) == 4.0
+    cmd[6] = 0.4  # left in 40 m: not yet
+    assert turn_capped(12.0, cmd, 6.0) == 12.0
+    cmd[1], cmd[3], cmd[6] = 0.0, 1.0, 0.1  # straight on: no cap
+    assert turn_capped(12.0, cmd, 6.0) == 12.0
+
+
+def test_colour_tokens_find_a_small_lamp_in_its_cell():
+    from metatraffic3d.driving.transformer import DETAIL, colour_tokens
+
+    img = np.full((2, 96, 160, 3), 90, np.uint8)  # grey street
+    img[0, 20:22, 120:122] = (250, 30, 25)  # a 2 x 2 px red lamp: cell row 0, column 3, sub-cell (1, 1)
+    img[1, 50:52, 10:12] = (40, 230, 120)  # a green one: row 1, column 0, sub-cell (1, 0)
+    c = colour_tokens(img)
+    assert c.shape == (2, 15, DETAIL) and c.dtype == np.uint8
+    red = c[0].reshape(15, 4, 3)[..., 0]
+    assert red.argmax() == 3 * 4 + 3 and red.max() > 200 and np.sort(red.ravel())[-2] == 0
+    green = c[1].reshape(15, 4, 3)[..., 1]
+    assert green.argmax() == 5 * 4 + 2 and green.max() > 100

@@ -43,6 +43,12 @@ HIDDEN = np.array([0.0, 0.0, -60.0])
 G_OFF = 4  # geom group that is never drawn (pooled bodies not in use)
 
 
+def lens_quat(yaw: float) -> np.ndarray:
+    """Orientation (w, x, y, z) that turns a lit lens disc (a cylinder along z) to face ``yaw``."""
+    c, s = math.cos(yaw / 2), math.sin(yaw / 2)
+    return math.sqrt(0.5) * np.array([c, -s, c, s])
+
+
 # No headlight spot lights: in MuJoCo's renderer an active spot light leaves the rest of the
 # scene unlit (found 2026-11-08, also with castshadow off). Night is a dim, street-lit city:
 # low sun and ambient light, glowing traffic lamps, a dark sky.
@@ -349,7 +355,8 @@ class MujocoCity:
                 k, g = self.lit[used]
                 used += 1
                 self._show(k)
-                d.mocap_pos[k] = sh.lamps[idx]
+                d.mocap_pos[k] = np.add(sh.lamps[idx], (0.014 * math.cos(sh.yaw), 0.014 * math.sin(sh.yaw), 0.0))
+                d.mocap_quat[k] = lens_quat(sh.yaw)
                 m.geom_matid[g] = self.mat[mat]
             for k, _ in self.lit[used:]:
                 self._hide(k)

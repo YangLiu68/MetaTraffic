@@ -173,16 +173,18 @@ def build_mjcf(world: World, out_dir: str, assets: AssetLibrary | None = None,
 
     # ---- traffic-light lamps: dark lenses baked into one mesh, a pool of lit lamps placed at run time
     if world.signals:
-        from ...meshes import icosphere
+        from ...meshes import cylinder, transform
 
-        lens = [icosphere(0.13, center=xyz) for sh in world.signals for xyz in sh.lamps]
+        # flat lens discs facing the approach: no colour can be seen from the side or from behind
+        disc_v, disc_f = cylinder(0.13, 0.02, n=12, axis="x")
+        lens = [(transform(disc_v, *xyz, sh.yaw), disc_f) for sh in world.signals for xyz in sh.lamps]
         v, f = merge(lens)
         mesh_asset("signal_lenses", v, f)
         body_xml.append(f'<geom name="signal_lenses" type="mesh" mesh="signal_lenses" rgba="0.12 0.12 0.12 1" '
                         f'contype="0" conaffinity="0" group="{G_PROPS}"/>')  # fmt: skip
         for i in range(LIT_LAMPS):
-            body_xml.append(f'<body name="lit{i}" mocap="true" pos="{cx:.1f} {cy:.1f} -60"><geom name="lit{i}" type="sphere" '
-                            f'size="0.15" material="red_on" contype="0" conaffinity="0" group="{G_PROPS}"/></body>')  # fmt: skip
+            body_xml.append(f'<body name="lit{i}" mocap="true" pos="{cx:.1f} {cy:.1f} -60"><geom name="lit{i}" type="cylinder" '
+                            f'size="0.14 0.012" material="red_on" contype="0" conaffinity="0" group="{G_PROPS}"/></body>')  # fmt: skip
 
     # ---- asset helper for dynamic things
     def parts_of(name: str, lod: str = "high"):

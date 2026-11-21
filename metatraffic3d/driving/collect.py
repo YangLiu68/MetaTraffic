@@ -10,7 +10,10 @@
   time, so episodes do not all end in the policy's first mistake.
 
 Each episode is one ``.npz``: JPEG bytes of every camera frame (flattened + offsets), state,
-command, expert controls, gear and target speed (m/s, see ``control.py``), and per-step metadata.
+command, expert controls, gear and target speed (m/s, see ``control.py``), what the next junction
+asks for (``ctl``: ``env.CONTROL_AHEAD`` index, ``ctl_dist``: metres to its stop line; privileged
+labels for an auxiliary perception loss), lamp-colour detail of every camera from the raw frames
+(``colour``: ``transformer.colour_tokens``) and per-step metadata.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from ..config import SimConfig
 from ..world import build_world
 from .env import DrivingEnv
 from .jpeg import decode, encode  # noqa: F401  (re-exported)
+from .transformer import colour_tokens
 
 
 def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_steps: int = 2400,
@@ -38,6 +42,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
     if policy is not None and hasattr(policy, "reset"):
         policy.reset()
     frames, states, commands, controls, gears, speeds, meta, by_policy = [], [], [], [], [], [], [], []
+    ctl_ahead, colours = [], []
     reason = None
     expert_turn = policy is None or rng.random() < beta
     for _ in range(max_steps):
@@ -52,11 +57,13 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
             act = pol
         by_policy.append(not expert_turn)
         frames.append([encode(im) for im in obs["images"]])
+        colours.append(colour_tokens(obs["images"]))  # from the raw frames: JPEG would blur the lamps
         states.append(obs["state"])
         commands.append(obs["command"])
         controls.append(label["control"])
         gears.append(label["gear"])
         speeds.append(label["speed"])
+        ctl_ahead.append(env.control_ahead())
         obs, r, term, trunc, info = env.step(act)
         meta.append((r, env.car.state().speed))
         if term or trunc:
@@ -69,6 +76,8 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         "state": np.array(states, np.float32), "command": np.array(commands, np.float32),
         "control": np.array(controls, np.float32), "gear": np.array(gears, np.int64),
         "speed": np.array(speeds, np.float32),
+        "colour": np.array(colours, np.uint8),
+        "ctl": np.array([c[0] for c in ctl_ahead], np.int8), "ctl_dist": np.array([c[1] for c in ctl_ahead], np.float32),
         "reward": np.array([m[0] for m in meta], np.float32), "reason": str(reason),
         "by_policy": np.array(by_policy, bool),
         "weather": env.weather, "infractions": json.dumps(info["privileged"]["infractions"]),

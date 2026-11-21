@@ -11,7 +11,10 @@
    dropout, as in Waymo's ChauffeurNet). Recordings that carry the autopilot's target speed
    (``collect`` stores it) also train the speed-target output (by default the acceleration the
    target asks for: ``transformer.target_output``); a model trained on them drives with it
-   through cruise control (``control.py``).
+   through cruise control (``control.py``). Recordings with the junction-control label train an
+   auxiliary head on what the next junction asks for (none / green / yellow / red / stop), and
+   ``--detail`` adds their lamp-colour detail (``transformer.colour_tokens``) to the image
+   tokens: small traffic lights that the frozen ResNet features do not keep.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -29,7 +32,7 @@ import time
 import numpy as np
 
 from .jpeg import decode
-from .transformer import FEAT, HORIZON, N_TOK, history_index, target_output
+from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, target_output
 
 
 def peak_memory_gb() -> float:
@@ -79,15 +82,19 @@ def cache_features(path: str, enc, cache_dir: str, batch: int = 64) -> np.ndarra
 
 
 class Demos:
-    def __init__(self, files: list[str], enc, cache_dir: str) -> None:
+    def __init__(self, files: list[str], enc, cache_dir: str, detail: bool = False) -> None:
         self.eps = []
+        self.detail = detail
         for f in files:
             z = np.load(f)
             n = len(z["state"])  # recordings older than the target-speed label have none (NaN)
             speed = z["speed"].astype(np.float32) if "speed" in z.files else np.full(n, np.nan, np.float32)
+            jct = z["ctl"].astype(np.int64) if "ctl" in z.files else np.full(n, -1, np.int64)  # -1: not recorded
             self.eps.append({"raw": cache_features(f, enc, cache_dir), "state": z["state"].astype(np.float32),
                              "command": z["command"].astype(np.float32), "control": z["control"].astype(np.float32),
-                             "gear": z["gear"].astype(np.int64), "speed": speed})  # fmt: skip
+                             "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip
+            if detail and "colour" in z.files:  # lamp colours (recordings older than them: zeros)
+                self.eps[-1]["det"] = z["colour"]
         self.items = np.array([(e, t) for e, ep in enumerate(self.eps) for t in range(len(ep["state"]))])
         self.has_speed = any(np.isfinite(ep["speed"]).any() for ep in self.eps)
 
@@ -105,7 +112,7 @@ class Demos:
             ep["feat"] = out
 
     def batch(self, items: np.ndarray, arch: str) -> dict:
-        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "chunk", "mask")}
+        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "jct", "chunk", "mask", "det")}
         for e, t in items:
             ep = self.eps[e]
             T = len(ep["state"])
@@ -114,6 +121,10 @@ class Demos:
                 out["img"].append(np.asarray(ep["feat"][idx], np.float32))
                 out["ages"].append(ages.astype(np.float32))
                 out["states"].append(ep["state"][idx])
+                if self.detail:
+                    det = ep.get("det")
+                    out["det"].append(det[idx].astype(np.float32) / 255.0 if det is not None else
+                                      np.zeros((len(idx),) + ep["feat"].shape[1:3] + (DETAIL,), np.float32))  # fmt: skip
             else:
                 out["img"].append(np.asarray(ep["feat"][t], np.float32).mean(axis=1))  # pooled = ResNet avgpool
                 out["states"].append(ep["state"][t])
@@ -121,6 +132,7 @@ class Demos:
             out["ctl"].append(ep["control"][t])
             out["gear"].append(ep["gear"][t])
             out["speed"].append(ep["speed"][t])
+            out["jct"].append(ep["jct"][t])
             fut = np.arange(t + 1, t + 1 + HORIZON)
             out["chunk"].append(ep["control"][np.minimum(fut, T - 1)])
             out["mask"].append((fut < T).astype(np.float32))
@@ -139,6 +151,10 @@ def main(argv=None) -> None:
     ap.add_argument("--val", type=float, default=0.15)
     ap.add_argument("--chunk-weight", type=float, default=0.5)
     ap.add_argument("--speed-weight", type=float, default=2.0, help="weight of the speed-target loss")
+    ap.add_argument("--detail", action="store_true",
+                    help="add lamp-colour detail to the image tokens (transformer.colour_tokens): small lights")
+    ap.add_argument("--control-weight", type=float, default=0.5,
+                    help="weight of the auxiliary loss: what the next junction asks for (light colour / stop)")
     ap.add_argument("--speed-target", choices=["accel", "speed"], default="accel",
                     help="what the speed-target output learns (see transformer.target_output)")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
@@ -175,7 +191,7 @@ def main(argv=None) -> None:
         val_files = [files[i] for i in sorted(order[:n_val])]
     tr_files = [f for f in files if f not in val_files]
     t0 = time.time()
-    tr, va = Demos(tr_files, enc, a.cache), Demos(val_files, enc, a.cache)
+    tr, va = Demos(tr_files, enc, a.cache, a.detail), Demos(val_files, enc, a.cache, a.detail)
     if enc is not None:
         del enc
         if torch.backends.mps.is_available():
@@ -192,7 +208,7 @@ def main(argv=None) -> None:
           f"{'from --init' if math.isnan(pca.explained) else f'keeps {pca.explained:.1%} of the variance'}; "
           f"peak memory {peak_memory_gb():.2f} GB", flush=True)  # fmt: skip
     n_cams = tr.eps[0]["feat"].shape[1]
-    model = (make_driveformer(n_cams, feat_dim=a.pca) if a.arch == "transformer"
+    model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0) if a.arch == "transformer"
              else make_head(n_cams, feat_dim=a.pca)).to(dev)  # fmt: skip
     if init is not None:
         assert init["arch"] == a.arch, f"--init is a {init['arch']} checkpoint"
@@ -219,7 +235,7 @@ def main(argv=None) -> None:
                 # repeat the current one, so the policy cannot simply continue its own past speed / gear
                 hide = torch.rand(states.shape[0], device=dev) < a.motion_dropout
                 states = torch.where(hide[:, None, None], states[:, -1:].expand_as(states), states)
-            mean, gl, chunk, _ = model(img, tt["ages"], states, tt["cmd"])
+            mean, gl, chunk, _ = model(img, tt["ages"], states, tt["cmd"], tt.get("det"))
         else:
             mean, gl, _ = model(img, tt["states"], tt["cmd"])
         loss, m = bc_loss(mean, gl, tt["ctl"], tt["gear"], w_ctl, w_gear, pedal_logits=model.last_pedal_logits)
@@ -243,6 +259,15 @@ def main(argv=None) -> None:
                 if not train:
                     m["n_speed"] = float(known.sum())
                     m["err_speed"] = float((err * known.float()).sum())
+            seen = tt["jct"] >= 0
+            if seen.any() and a.control_weight > 0:  # what the next junction asks for, where recorded
+                ce = torch.nn.functional.cross_entropy(model.last_ctl, tt["jct"].clamp(min=0), reduction="none")
+                loss = loss + a.control_weight * (ce * seen.float()).sum() / seen.sum()
+                if not train:
+                    hit = (model.last_ctl.argmax(1) == tt["jct"]) & seen
+                    red = (tt["jct"] == 3) & seen
+                    m["n_jct"], m["hit_jct"] = float(seen.sum()), float(hit.sum())
+                    m["n_red"], m["hit_red"] = float(red.sum()), float((hit & red).sum())
         return loss, m
 
     vidx = np.sort(np.random.default_rng(1).permutation(len(va.items))[:6000])  # fixed spread-out val subset
@@ -268,12 +293,15 @@ def main(argv=None) -> None:
                 for k, v in m.items():
                     vm[k] = vm.get(k, 0.0) + v
                 nb += 1
-        counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed")}
+        counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed",
+                                              "n_jct", "hit_jct", "n_red", "hit_red")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
                "brake_moving_l1": counts["err_brake"] / max(counts["n_brake"], 1.0),
                "target_l1": counts["err_speed"] / max(counts["n_speed"], 1.0), "n_speed": int(counts["n_speed"]),
+               "control_acc": counts["hit_jct"] / max(counts["n_jct"], 1.0), "red_recall": counts["hit_red"] / max(counts["n_red"], 1.0),
+               "n_red": int(counts["n_red"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
             torch.mps.empty_cache()
@@ -286,7 +314,7 @@ def main(argv=None) -> None:
         torch.save({"arch": a.arch, "model": best[1], "n_cams": n_cams, "pretrained": True, "log": log,
                     "feat_dim": a.pca, "pca_mean": pca.mean, "pca_comp": pca.comp, "pca_explained": pca.explained,
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
-                    "target": a.speed_target,
+                    "target": a.speed_target, "detail": DETAIL if a.detail else 0,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

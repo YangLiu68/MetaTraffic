@@ -48,6 +48,7 @@ from .expert import ExpertDriver
 
 COMMANDS = ("follow", "left", "right", "straight", "uturn", "arrive")
 DEFAULT_CAMERAS = ("front_main", "pillar_left", "pillar_right", "rear")
+CONTROL_AHEAD = ("none", "green", "yellow", "red", "stop")  # labels of ``DrivingEnv.control_ahead``
 NO_ROUTE = 1e4  # "remaining distance" when no route to the destination exists
 WEATHER_P = {"clear": 0.4, "overcast": 0.15, "dusk": 0.12, "night": 0.13, "rain": 0.12, "fog": 0.08}
 # Each penalty outweighs the time that breaking the rule saves: a full stop at a stop sign delays
@@ -270,6 +271,22 @@ class DrivingEnv:
         act = {"control": np.array([steer, throttle, brake], np.float32), "gear": gear, "speed": self.expert.v_ref}
         self._expert_cache = (self._steps, act)
         return act
+
+    def control_ahead(self, within: float = 40.0) -> tuple[int, float]:
+        """What the next junction asks of the ego (privileged; a training label for agents that must
+        see it): ``CONTROL_AHEAD`` index (none, green, yellow, red, stop) and the metres to its stop
+        line. Signals out of order count as stops; nothing within ``within`` m counts as none."""
+        v, net = self.tracker.veh, self.sim.net
+        if v is None or v.on != LANE:
+            return 0, within
+        lane = net.lanes[v.elem]
+        dist = lane.length - v.s
+        ctl = net.nodes[net.dedges[lane.dedge].end].control
+        if ctl is None or dist > within or not lane.out_conns:
+            return 0, min(dist, within)
+        if ctl.kind == "signal" and not ctl.outage:
+            return 1 + "GYR".index(ctl.state(lane.dedge, self.sim.time)), dist
+        return (4, dist) if ctl.must_stop(lane.dedge) else (0, dist)
 
     def step(self, action: dict):
         sim = self.sim

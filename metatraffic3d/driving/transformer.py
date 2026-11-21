@@ -19,6 +19,8 @@ embeddings. A pre-norm transformer encoder mixes everything; the query tokens re
   speed target behind the pedals (``target_output``); a checkpoint trained on speed targets
   drives with it through the autopilot's cruise control and gearbox (``control.py``) and uses
   the pedal and gear outputs only as auxiliary targets;
+* what the next junction asks for (none / green / yellow / red / stop): an auxiliary target that
+  makes the action token look for the light that matters, not just copy what the car is doing;
 * a chunk of the next ``HORIZON`` controls (1 s) - an auxiliary, trajectory-like target that
   makes the policy plan ahead and keeps successive actions consistent;
 * a value estimate for RL fine-tuning.
@@ -36,10 +38,14 @@ HORIZON = 10
 GRID = (3, 5)  # ResNet-18 layer4 grid for 96 x 160 images
 N_TOK = GRID[0] * GRID[1]
 FEAT = 512
+DETAIL = 12  # lamp-colour detail per image token: 2 x 2 sub-cells x (red, green, amber), see colour_tokens
 DT = 0.1
 SPEED_SCALE = 10.0  # m/s per unit of the speed-target output when it is a target speed
 ACCEL_SCALE = 2.0  # m/s^2 per unit when it is a target acceleration
-NEW_HEADS = ("speed_head.weight", "speed_head.bias")  # missing from checkpoints older than the speed head
+N_CONTROL = 5  # env.CONTROL_AHEAD: none, green, yellow, red, stop
+# parts missing from older checkpoints (they start untrained): the speed target, the junction-control
+# probe and the detail-token projection (which starts at zero, so a warm start drives as before)
+NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.")
 
 
 def _torch():
@@ -80,14 +86,41 @@ class SpatialEncoder:
         return f.flatten(2).transpose(1, 2).reshape(b, n, -1, FEAT)
 
 
+def colour_tokens(images: np.ndarray) -> np.ndarray:
+    """Lamp-colour detail of camera frames (..., H, W, 3) uint8 -> (..., 15, DETAIL) uint8.
+
+    For each of the 3 x 5 image-token cells, split 2 x 2, the strongest red, green and amber
+    pixel (how much that colour stands out of the other channels). A lit traffic lamp 25 m ahead
+    is 2-4 pixels at 160 x 96: the frozen ResNet's layer4 averages it away (a linear probe on
+    those features reads the light no better than 63% on unseen maps; on these, 91%). JPEG's
+    colour subsampling wipes it out too, so ``collect`` stores them from the raw frames."""
+    *lead, h, w, _ = images.shape
+    gh, gw = GRID[0] * 2, GRID[1] * 2
+    im = images[..., : h // gh * gh, : w // gw * gw, :].astype(np.int16)
+    r, g, b = im[..., 0], im[..., 1], im[..., 2]
+    red = np.clip(r - np.maximum(g, b), 0, 255)
+    green = np.clip(g - r, 0, 255) * (g > 128)
+    amber = np.clip(np.minimum(r, g) - b, 0, 255) * (r > 150)
+    c = np.stack([red, green, amber], -1).reshape(*lead, gh, h // gh, gw, w // gw, 3).max(axis=(-4, -2))
+    # (..., 6, 10, 3) -> cells (3, 5), each with its 2 x 2 sub-cells x 3 colours
+    c = c.reshape(*lead, GRID[0], 2, GRID[1], 2, 3)
+    c = np.moveaxis(c, -4, -3).reshape(*lead, N_TOK, DETAIL)
+    return c.astype(np.uint8)
+
+
 def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int = 8, state_dim: int = 12,
-                     cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT):  # fmt: skip
+                     cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0):  # fmt: skip
     torch, nn = _torch()
 
     class DriveFormer(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.img_proj = nn.Sequential(nn.LayerNorm(feat_dim), nn.Linear(feat_dim, d))
+            self.detail_dim = detail_dim
+            if detail_dim:  # lamp-colour detail is added to every camera's image tokens (same grid cells)
+                self.det_proj = nn.Linear(detail_dim, d)  # no LayerNorm: how bright a lamp is matters
+                nn.init.zeros_(self.det_proj.weight)
+                nn.init.zeros_(self.det_proj.bias)
             self.cam_emb = nn.Embedding(n_cams, d)
             self.pos_emb = nn.Embedding(N_TOK, d)
             self.type_emb = nn.Embedding(5, d)  # image, state, command, action/chunk query, value query
@@ -101,6 +134,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.norm = nn.LayerNorm(d)
             self.act_head = nn.Linear(d, 3 + n_gears)
             self.speed_head = nn.Linear(d, 1)
+            self.ctl_head = nn.Linear(d, N_CONTROL)  # auxiliary: what the next junction asks for (light colour / stop)
             self.chunk_head = nn.Linear(d, HORIZON * 3)
             self.value_head = nn.Sequential(nn.Linear(d, 128), nn.ReLU(), nn.Linear(128, 1))
             self.log_std = nn.Parameter(torch.full((3,), -1.6))
@@ -110,11 +144,14 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             a = age[..., None] * self.freqs
             return self.time_proj(torch.cat([a.sin(), a.cos()], dim=-1))
 
-        def forward(self, img, ages, states, command):
-            """img (B, T, N, 15, feat_dim); ages (B, T) s; states (B, T, 12); command (B, 7)."""
+        def forward(self, img, ages, states, command, det=None):
+            """img (B, T, N, 15, feat_dim); ages (B, T) s; states (B, T, 12); command (B, 7);
+            det (B, T, N, 15, detail_dim): lamp-colour detail / 255 (``colour_tokens``; models with detail_dim)."""
             b, t, n, k, _ = img.shape
             dev = img.device
             tok = self.img_proj(img)
+            if self.detail_dim:
+                tok = tok + self.det_proj(det)
             tok = tok + self.cam_emb(torch.arange(n, device=dev))[None, None, :, None, :]
             tok = tok + self.pos_emb(torch.arange(k, device=dev))[None, None, None, :, :]
             te = self.time_embed(ages)  # (B, T, d)
@@ -139,6 +176,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
             mean = torch.stack([torch.tanh(raw[:, 0]), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
             self.last_speed = self.speed_head(qa).squeeze(-1)  # speed target (see target_output)
+            self.last_ctl = self.ctl_head(qa)  # logits over N_CONTROL (an auxiliary target only)
             ch = self.chunk_head(qc).view(b, HORIZON, 3)
             chunk = torch.stack([torch.tanh(ch[..., 0]), torch.sigmoid(ch[..., 1]), torch.sigmoid(ch[..., 2])], dim=-1)
             return mean, out[:, 3:], chunk, self.value_head(qv).squeeze(-1)
@@ -168,10 +206,18 @@ def target_speed(out: float, speed: float, target: str = "accel") -> float:
     return max(speed + LOOK * out * ACCEL_SCALE, 0.0)
 
 
+def turn_capped(v_ref: float, command: np.ndarray, cap: float, within: float = 25.0) -> float:
+    """The autopilot's rule for turns, from the route command the agent is given (one-hot of
+    follow / left / right / straight / U-turn / arrive, then metres to the junction / 100): no
+    faster than ``cap`` within ``within`` m of a left, right or U-turn."""
+    turn = command[1] + command[2] + command[4] > 0.5
+    return min(v_ref, cap) if turn and command[6] * 100.0 < within else v_ref
+
+
 def load_weights(model, state: dict) -> None:
     """Load a checkpoint, which may predate the target-speed head (that head then starts untrained)."""
     missing, unexpected = model.load_state_dict(state, strict=False)
-    assert not unexpected and set(missing) <= set(NEW_HEADS), (missing, unexpected)
+    assert not unexpected and all(k.startswith(NEW_PARTS) for k in missing), (missing, unexpected)
 
 
 class PCA:
@@ -213,7 +259,7 @@ class TransformerRunner:
     """Callable policy for the env with its own frame history (call ``reset()`` per episode)."""
 
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
-                 one_pedal: bool = True, speed: str | None = None) -> None:  # fmt: skip
+                 one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0) -> None:  # fmt: skip
         from .control import SpeedDriver
 
         self.model = model.to(encoder.dev).eval()
@@ -222,12 +268,14 @@ class TransformerRunner:
         self.jpeg = jpeg  # training frames were JPEG-compressed; match that at run time
         self.one_pedal = one_pedal  # keep only the larger pedal (policy.pick_one_pedal)
         self.speed = speed  # "accel" / "speed": drive with the speed target through cruise control (control.py)
+        self.turn_cap = turn_cap  # m/s: hand-written cap on the target speed near a turn (0 = off; see turn_capped)
         self.cruise = SpeedDriver(DT)
         self.reset()
 
     def reset(self) -> None:
         self.frames: list = []
         self.states: list = []
+        self.details: list = []
         self.cruise.reset()
         self.v_ref = 0.0
 
@@ -238,6 +286,8 @@ class TransformerRunner:
 
         images = roundtrip(obs["images"]) if self.jpeg else obs["images"]
         f = self.enc(images[None])[0]  # (N, 15, 512)
+        if self.model.detail_dim:  # from the raw frames, as collect records them
+            self.details.append(torch.as_tensor(colour_tokens(obs["images"]), device=dev).float() / 255.0)
         self.frames.append(self.pca(f) if self.pca is not None else f)
         self.states.append(torch.as_tensor(obs["state"], device=dev))
         t = len(self.frames) - 1
@@ -245,17 +295,20 @@ class TransformerRunner:
         img = torch.stack([self.frames[i] for i in idx])[None]
         st = torch.stack([self.states[i] for i in idx])[None]
         cm = torch.as_tensor(obs["command"][None], device=dev)
+        det = torch.stack([self.details[i] for i in idx])[None] if self.model.detail_dim else None
         with torch.no_grad():
-            mean, gl, _, _ = self.model(img, torch.as_tensor(ages[None], dtype=torch.float32, device=dev), st, cm)
+            mean, gl, _, _ = self.model(img, torch.as_tensor(ages[None], dtype=torch.float32, device=dev), st, cm, det)
         keep = HIST * STRIDE + 1
         if len(self.frames) > keep:  # only the history window is needed
             drop = len(self.frames) - keep
-            self.frames, self.states = self.frames[drop:], self.states[drop:]
+            self.frames, self.states, self.details = self.frames[drop:], self.states[drop:], self.details[drop:]
         from .policy import pick_one_pedal
 
         ctl = mean[0].cpu().numpy().astype(np.float32)
         if self.speed:
             self.v_ref = target_speed(float(self.model.last_speed[0]), float(obs["state"][0]) * 15.0, self.speed)
+            if self.turn_cap:
+                self.v_ref = turn_capped(self.v_ref, obs["command"], self.turn_cap)
             throttle, brake, gear = self.cruise(self.v_ref, obs["state"])
             return {"control": np.array([ctl[0], throttle, brake], np.float32), "gear": gear}
         return {"control": pick_one_pedal(ctl) if self.one_pedal else ctl, "gear": int(gl[0].argmax().item())}
