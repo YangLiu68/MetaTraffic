@@ -206,6 +206,25 @@ def test_detail_tokens_start_silent_and_learn():
     assert new.det_proj.weight.grad.abs().sum() > 0
 
 
+def test_light_reader_learns_from_its_label_only():
+    """The light reader's verdict goes to the policy, but only the junction-control label trains it."""
+    torch.manual_seed(0)
+    m = make_driveformer(n_cams=2, feat_dim=16, detail_dim=8).train()
+    with torch.no_grad():
+        m.light_proj.weight.normal_()  # as after training: the policy listens to the reader
+    x = (torch.randn(3, HIST, 2, 15, 16), torch.zeros(3, HIST), torch.randn(3, HIST, 12), torch.randn(3, 7))
+    det = torch.rand(3, HIST, 2, 15, 8)
+    mean = m(*x, det)[0]
+    assert m.last_ctl.shape == (3, 5)
+    mean.sum().backward()
+    assert all(p.grad is None or not p.grad.any() for p in m.light.parameters())  # the action loss leaves it alone
+    assert m.light_proj.weight.grad.abs().sum() > 0  # but the policy learns how to use its verdict
+    m.zero_grad()
+    m(*x, det)
+    torch.nn.functional.cross_entropy(m.last_ctl, torch.tensor([0, 3, 4])).backward()
+    assert m.light[0].weight.grad.abs().sum() > 0
+
+
 def test_turn_cap_reads_the_route_command():
     from metatraffic3d.driving.transformer import turn_capped
 

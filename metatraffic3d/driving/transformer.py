@@ -44,8 +44,9 @@ SPEED_SCALE = 10.0  # m/s per unit of the speed-target output when it is a targe
 ACCEL_SCALE = 2.0  # m/s^2 per unit when it is a target acceleration
 N_CONTROL = 5  # env.CONTROL_AHEAD: none, green, yellow, red, stop
 # parts missing from older checkpoints (they start untrained): the speed target, the junction-control
-# probe and the detail-token projection (which starts at zero, so a warm start drives as before)
-NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.")
+# probe, the detail-token projection and the light reader with its input to the policy (both
+# projections start at zero, so a warm start drives as before)
+NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.")
 
 
 def _torch():
@@ -121,6 +122,16 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
                 self.det_proj = nn.Linear(detail_dim, d)  # no LayerNorm: how bright a lamp is matters
                 nn.init.zeros_(self.det_proj.weight)
                 nn.init.zeros_(self.det_proj.bias)
+                # light reader: a small classifier of what the next junction asks for (none / green /
+                # yellow / red / stop) from the lamp colours of the whole history and the speed, trained
+                # on that label alone; the policy gets its probabilities with the route command. Read
+                # through the transformer's action query the label reached 77% (red 61%) on unseen
+                # episodes; read directly from the colours, 89% (red 87%, 98% within 5 m of the line).
+                self.light = nn.Sequential(nn.Linear(HIST * n_cams * N_TOK * detail_dim + 1, 512), nn.ReLU(),
+                                           nn.Dropout(0.2), nn.Linear(512, 256), nn.ReLU(), nn.Linear(256, N_CONTROL))  # fmt: skip
+                self.light_proj = nn.Linear(N_CONTROL, d)
+                nn.init.zeros_(self.light_proj.weight)
+                nn.init.zeros_(self.light_proj.bias)
             self.cam_emb = nn.Embedding(n_cams, d)
             self.pos_emb = nn.Embedding(N_TOK, d)
             self.type_emb = nn.Embedding(5, d)  # image, state, command, action/chunk query, value query
@@ -157,7 +168,11 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             te = self.time_embed(ages)  # (B, T, d)
             tok = tok + te[:, :, None, None, :] + self.type_emb.weight[0]
             st = self.state_proj(states) + te + self.type_emb.weight[1]
-            cm = (self.cmd_proj(command) + self.type_emb.weight[2])[:, None]
+            cm = self.cmd_proj(command) + self.type_emb.weight[2]
+            if self.detail_dim:  # the light reader's verdict rides with the route command
+                light = self.light(torch.cat([det.flatten(1), states[:, -1, :1]], 1))
+                cm = cm + self.light_proj(light.softmax(-1).detach())  # it learns from its label only
+            cm = cm[:, None]
             q = self.queries[None].expand(b, -1, -1) + self.type_emb.weight[[3, 3, 4]][None]
             x = torch.cat([tok.reshape(b, t * n * k, -1), st, cm, q], dim=1)
             if self.training and torch.is_grad_enabled():
@@ -176,7 +191,8 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
             mean = torch.stack([torch.tanh(raw[:, 0]), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
             self.last_speed = self.speed_head(qa).squeeze(-1)  # speed target (see target_output)
-            self.last_ctl = self.ctl_head(qa)  # logits over N_CONTROL (an auxiliary target only)
+            # logits over N_CONTROL: the light reader's where there is one, else an auxiliary probe
+            self.last_ctl = light if self.detail_dim else self.ctl_head(qa)
             ch = self.chunk_head(qc).view(b, HORIZON, 3)
             chunk = torch.stack([torch.tanh(ch[..., 0]), torch.sigmoid(ch[..., 1]), torch.sigmoid(ch[..., 2])], dim=-1)
             return mean, out[:, 3:], chunk, self.value_head(qv).squeeze(-1)

@@ -14,7 +14,9 @@
    through cruise control (``control.py``). Recordings with the junction-control label train an
    auxiliary head on what the next junction asks for (none / green / yellow / red / stop), and
    ``--detail`` adds their lamp-colour detail (``transformer.colour_tokens``) to the image
-   tokens: small traffic lights that the frozen ResNet features do not keep. Older recordings
+   tokens: small traffic lights that the frozen ResNet features do not keep, and a light reader
+   (a small classifier of the junction-control label from those colours) whose verdict the
+   policy gets with the route command. Older recordings
    have no lamp colours (zeros); ``--detail-weight`` draws the ones that do more often.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
@@ -158,6 +160,7 @@ def main(argv=None) -> None:
                     help="weight of the auxiliary loss: what the next junction asks for (light colour / stop)")
     ap.add_argument("--speed-target", choices=["accel", "speed"], default="accel",
                     help="what the speed-target output learns (see transformer.target_output)")
+    ap.add_argument("--light-lr", type=float, default=10.0, help="learning-rate multiple of the light reader")
     ap.add_argument("--detail-weight", type=float, default=1.0,
                     help="with --detail: draw steps of recordings that have lamp colours this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
@@ -220,11 +223,18 @@ def main(argv=None) -> None:
         else:
             model.load_state_dict(init["model"])
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-2 if a.arch == "transformer" else 1e-4)
+    # the light reader (models with detail) is a small classifier that starts from scratch: a higher rate
+    light = [p for n, p in model.named_parameters() if n.startswith("light.")]
+    rest = [p for n, p in model.named_parameters() if not n.startswith("light.")]
+    groups, max_lr = [{"params": rest}], [a.lr]
+    if light:
+        groups.append({"params": light, "lr": a.lr * a.light_lr})
+        max_lr.append(a.lr * a.light_lr)
+    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=1e-2 if a.arch == "transformer" else 1e-4)
     steps_per_epoch = len(tr.items) // a.batch
     if a.max_steps_per_epoch:
         steps_per_epoch = min(steps_per_epoch, a.max_steps_per_epoch)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch, pct_start=0.1)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lr, total_steps=a.epochs * steps_per_epoch, pct_start=0.1)
 
     def run(b: dict, train: bool):
         tt = {k: torch.as_tensor(v, device=dev) for k, v in b.items()}
