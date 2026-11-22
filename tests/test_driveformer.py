@@ -225,6 +225,27 @@ def test_light_reader_learns_from_its_label_only():
     assert m.light[0].weight.grad.abs().sum() > 0
 
 
+def test_blind_wheel_hides_the_steering_angle_only():
+    """With blind_wheel the policy cannot copy the wheel angle it already has (state[9])."""
+    from metatraffic3d.driving.transformer import WHEEL
+
+    torch.manual_seed(0)
+    x = [torch.randn(2, HIST, 2, 15, 16), torch.zeros(2, HIST), torch.randn(2, HIST, 12), torch.randn(2, 7)]
+    other = x[2].clone()
+    other[..., WHEEL] += 1.0
+    for blind in (True, False):
+        m = make_driveformer(n_cams=2, feat_dim=16, blind_wheel=blind).eval()
+        with torch.no_grad():
+            same = torch.allclose(m(*x)[0], m(x[0], x[1], other, x[3])[0])
+        assert same == blind
+    m = make_driveformer(n_cams=2, feat_dim=16, blind_wheel=True).eval()
+    speed = x[2].clone()
+    speed[..., 0] += 1.0  # the rest of the state still counts
+    with torch.no_grad():
+        assert not torch.allclose(m(*x)[0], m(x[0], x[1], speed, x[3])[0])
+    assert "state_keep" not in m.state_dict()  # old checkpoints load into either kind
+
+
 def test_turn_cap_reads_the_route_command():
     from metatraffic3d.driving.transformer import turn_capped
 

@@ -43,6 +43,7 @@ DT = 0.1
 SPEED_SCALE = 10.0  # m/s per unit of the speed-target output when it is a target speed
 ACCEL_SCALE = 2.0  # m/s^2 per unit when it is a target acceleration
 N_CONTROL = 5  # env.CONTROL_AHEAD: none, green, yellow, red, stop
+WHEEL = 9  # index of the steering-wheel angle in the state vector (env._observe)
 # parts missing from older checkpoints (they start untrained): the speed target, the junction-control
 # probe, the detail-token projection and the light reader with its input to the policy (both
 # projections start at zero, so a warm start drives as before)
@@ -110,7 +111,13 @@ def colour_tokens(images: np.ndarray) -> np.ndarray:
 
 
 def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int = 8, state_dim: int = 12,
-                     cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0):  # fmt: skip
+                     cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0,
+                     blind_wheel: bool = False):  # fmt: skip
+    """``blind_wheel``: hide the steering-wheel angle (state[9]) from the policy. The expert steers
+    smoothly, so the angle the wheel already has predicts the next steering label well, and a model
+    that sees it leans on it: d14 moved its steering 0.4 per unit of wheel angle given and, in bends
+    (label 0.49), steered 0.28 (0.21 from the images alone), under-steering into parked cars
+    (copycat; the speed target had the same problem with the speedometer, see ``target_output``)."""
     torch, nn = _torch()
 
     class DriveFormer(nn.Module):
@@ -150,6 +157,10 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.value_head = nn.Sequential(nn.Linear(d, 128), nn.ReLU(), nn.Linear(128, 1))
             self.log_std = nn.Parameter(torch.full((3,), -1.6))
             self.n_cams = n_cams
+            self.blind_wheel = blind_wheel
+            keep = torch.ones(state_dim)
+            keep[WHEEL] = 0.0
+            self.register_buffer("state_keep", keep, persistent=False)
 
         def time_embed(self, age):  # age (..., ) seconds -> (..., d)
             a = age[..., None] * self.freqs
@@ -160,6 +171,8 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             det (B, T, N, 15, detail_dim): lamp-colour detail / 255 (``colour_tokens``; models with detail_dim)."""
             b, t, n, k, _ = img.shape
             dev = img.device
+            if self.blind_wheel:
+                states = states * self.state_keep
             tok = self.img_proj(img)
             if self.detail_dim:
                 tok = tok + self.det_proj(det)

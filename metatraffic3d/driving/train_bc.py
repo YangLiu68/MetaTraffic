@@ -18,6 +18,8 @@
    (a small classifier of the junction-control label from those colours) whose verdict the
    policy gets with the route command. Older recordings
    have no lamp colours (zeros); ``--detail-weight`` draws the ones that do more often.
+   ``--blind-wheel`` hides the steering-wheel angle from the policy (it copied it instead of
+   reading the road: ``transformer.make_driveformer``); a checkpoint trained so keeps it hidden.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -163,6 +165,8 @@ def main(argv=None) -> None:
     ap.add_argument("--light-lr", type=float, default=10.0, help="learning-rate multiple of the light reader")
     ap.add_argument("--detail-weight", type=float, default=1.0,
                     help="with --detail: draw steps of recordings that have lamp colours this many times as often")
+    ap.add_argument("--blind-wheel", action="store_true",
+                    help="hide the steering-wheel angle from the policy (kept on when --init was trained so)")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -214,7 +218,9 @@ def main(argv=None) -> None:
           f"{'from --init' if math.isnan(pca.explained) else f'keeps {pca.explained:.1%} of the variance'}; "
           f"peak memory {peak_memory_gb():.2f} GB", flush=True)  # fmt: skip
     n_cams = tr.eps[0]["feat"].shape[1]
-    model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0) if a.arch == "transformer"
+    a.blind_wheel = a.blind_wheel or bool(init is not None and init.get("blind_wheel"))
+    model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel)
+             if a.arch == "transformer"
              else make_head(n_cams, feat_dim=a.pca)).to(dev)  # fmt: skip
     if init is not None:
         assert init["arch"] == a.arch, f"--init is a {init['arch']} checkpoint"
@@ -337,7 +343,7 @@ def main(argv=None) -> None:
         torch.save({"arch": a.arch, "model": best[1], "n_cams": n_cams, "pretrained": True, "log": log,
                     "feat_dim": a.pca, "pca_mean": pca.mean, "pca_comp": pca.comp, "pca_explained": pca.explained,
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
-                    "target": a.speed_target, "detail": DETAIL if a.detail else 0,
+                    "target": a.speed_target, "detail": DETAIL if a.detail else 0, "blind_wheel": a.blind_wheel,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

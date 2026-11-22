@@ -193,7 +193,8 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     pca = PCA(ck["pca_mean"], ck["pca_comp"]) if "pca_comp" in ck else None
     feat_dim = ck.get("feat_dim", FEAT)
     if ck.get("arch") == "transformer":
-        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim, detail_dim=ck.get("detail", 0))
+        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim, detail_dim=ck.get("detail", 0),
+                                 blind_wheel=bool(ck.get("blind_wheel")))
         load_weights(model, ck["model"])
         speed = drive == "speed" or (drive == "auto" and bool(ck.get("speed")))
         assert not speed or ck.get("speed"), f"{path} has no trained speed-target head"
