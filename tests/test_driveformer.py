@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -110,6 +112,20 @@ def test_rl_explores_around_the_run_time_action_with_one_pedal():
     ctl = np.array([to_control(x) for x in d.sample((2000,))[:, 0].numpy()])
     assert not ((ctl[:, 1] > 0) & (ctl[:, 2] > 0)).any()  # never both pedals
     assert (ctl[:, 2] > 0).mean() < 0.01  # noise (almost) never taps a brake whose mean is near 0
+
+
+def test_rl_in_speed_mode_explores_the_speed_target_it_drives_with():
+    pytest.importorskip("mujoco")
+    from metatraffic3d.driving.rl import speed_dist
+    from metatraffic3d.driving.transformer import target_speed
+
+    mean = torch.tensor([[0.1, 0.3, 0.0], [-0.2, 0.0, 0.5]])
+    out = torch.tensor([0.4, -1.0], requires_grad=True)
+    d = speed_dist(mean, out, torch.full((3,), math.log(0.25)))
+    assert d.mean.flatten().tolist() == pytest.approx([0.1, 0.4, -0.2, -1.0])  # no noise: the run-time steer and target
+    assert target_speed(float(d.mean[0, 1]), 5.0) == pytest.approx(5.0 + 0.6 * 0.4 * 2.0)
+    d.log_prob(d.sample()).sum().backward()
+    assert out.grad is not None and out.grad.abs().sum() > 0  # the policy gradient reaches the speed head
 
 
 def test_target_speed_head_and_checkpoints_from_before_it():
