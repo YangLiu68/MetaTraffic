@@ -246,6 +246,30 @@ def test_blind_wheel_hides_the_steering_angle_only():
     assert "state_keep" not in m.state_dict()  # old checkpoints load into either kind
 
 
+def test_route_preview_starts_silent_and_skips_recordings_without_it():
+    """The route preview rides after the route command: a warm start drives as before, a command
+    vector without a preview (older recordings, zeros) adds nothing, and the preview can be learned."""
+    from metatraffic3d.driving.transformer import load_weights
+
+    torch.manual_seed(0)
+    old = make_driveformer(n_cams=2, feat_dim=16).eval()
+    new = make_driveformer(n_cams=2, feat_dim=16, route_dim=14).eval()
+    load_weights(new, old.state_dict())  # a checkpoint from before the preview
+    x = [torch.randn(2, HIST, 2, 15, 16), torch.zeros(2, HIST), torch.randn(2, HIST, 12)]
+    cmd = torch.cat([torch.randn(2, 7), torch.randn(2, 14)], 1)
+    with torch.no_grad():
+        assert torch.allclose(new(*x, cmd)[0], old(*x, cmd[:, :7])[0], atol=1e-6)
+        assert torch.allclose(old(*x, cmd)[0], old(*x, cmd[:, :7])[0])  # old models ignore the preview
+        new.route_proj[2].weight.normal_()
+        assert not torch.allclose(new(*x, cmd)[0], old(*x, cmd[:, :7])[0], atol=1e-4)
+        blank = cmd.clone()
+        blank[:, 7:] = 0.0
+        assert torch.allclose(new(*x, blank)[0], old(*x, cmd[:, :7])[0], atol=1e-6)
+    new.train()
+    new(*x, cmd)[0].sum().backward()
+    assert new.route_proj[0].weight.grad.abs().sum() > 0
+
+
 def test_turn_cap_reads_the_route_command():
     from metatraffic3d.driving.transformer import turn_capped
 

@@ -137,7 +137,7 @@ def main(argv=None) -> None:
     speed_mode = ck.get("target", "speed") if ck.get("speed") else None  # how the checkpoint drives (policy.py)
     detail = int(ck.get("detail", 0))
     model = make_driveformer(ck["n_cams"], feat_dim=ck.get("feat_dim", 512), detail_dim=detail,
-                             blind_wheel=bool(ck.get("blind_wheel"))).to(dev)
+                             blind_wheel=bool(ck.get("blind_wheel")), route_dim=int(ck.get("route", 0))).to(dev)
     load_weights(model, ck["model"])
     with torch.no_grad():
         model.log_std.fill_(math.log(a.init_std))

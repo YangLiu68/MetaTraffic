@@ -36,15 +36,30 @@ def test_driving_env_expert_drives(small_world, tmp_path):
     obs, info = env.reset(seed=3, options={"warmup": 2})
     assert obs["images"].shape == (4, 64, 96, 3) and obs["images"].dtype == np.uint8
     start = env._prev_remaining
+    from metatraffic3d.driving.env import CMD_DIM, COMMANDS, N_CMD, ROUTE_AHEAD, ROUTE_SCALE
+
+    assert obs["command"].shape == (CMD_DIM,)
+    turns, firsts = [], []
     for _ in range(300):
         code, dist = env.control_ahead()  # what the next junction asks for: a perception label
         assert 0 <= code < 5 and 0.0 <= dist <= 40.0
+        # route preview: the planned path ahead in the car's frame, a step at a time along it
+        pts = obs["command"][N_CMD:].reshape(-1, 2) * ROUTE_SCALE
+        firsts.append(pts[0])  # 2 m past the front bumper: ~4.5 m ahead of the centre, except in tight turns
+        gaps = np.hypot(*np.diff(pts, axis=0).T)  # chords of the path: no longer than the arcs between them
+        assert np.all(gaps <= np.diff(ROUTE_AHEAD) + 0.01)
+        cmd = COMMANDS[int(obs["command"][: len(COMMANDS)].argmax())]
+        if cmd in ("left", "right") and obs["command"][N_CMD - 1] * 100 < 8.0:
+            turns.append((cmd, pts[-1, 1]))
         obs, r, term, trunc, info = env.step(env.expert_action())
         if term or trunc:
             break
     kinds = [e["kind"] for e in info["privileged"]["infractions"]]
     assert "collision" not in kinds
     assert env._prev_remaining < start  # it made progress along the route
+    assert all((y > 3.0) if cmd == "left" else (y < -3.0) for cmd, y in turns)  # the preview bends with the turn
+    ahead, side = np.median(firsts, axis=0)
+    assert 3.5 < ahead < 5.5 and abs(side) < 0.5
     assert 0.0 <= env.expert_action()["speed"] < 20.0  # the target speed behind its pedals is a label
 
 

@@ -47,7 +47,7 @@ WHEEL = 9  # index of the steering-wheel angle in the state vector (env._observe
 # parts missing from older checkpoints (they start untrained): the speed target, the junction-control
 # probe, the detail-token projection and the light reader with its input to the policy (both
 # projections start at zero, so a warm start drives as before)
-NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.")
+NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.", "route_proj.")
 
 
 def _torch():
@@ -112,12 +112,18 @@ def colour_tokens(images: np.ndarray) -> np.ndarray:
 
 def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int = 8, state_dim: int = 12,
                      cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0,
-                     blind_wheel: bool = False):  # fmt: skip
+                     blind_wheel: bool = False, route_dim: int = 0):  # fmt: skip
     """``blind_wheel``: hide the steering-wheel angle (state[9]) from the policy. The expert steers
     smoothly, so the angle the wheel already has predicts the next steering label well, and a model
     that sees it leans on it: d14 moved its steering 0.4 per unit of wheel angle given and, in bends
     (label 0.49), steered 0.28 (0.21 from the images alone), under-steering into parked cars
-    (copycat; the speed target had the same problem with the speedometer, see ``target_output``)."""
+    (copycat; the speed target had the same problem with the speedometer, see ``target_output``).
+
+    ``route_dim``: the command vector carries a route preview after its first ``cmd_dim`` entries
+    (``env.route_preview``: the planned path ahead in the car's frame, as a navigation map shows it).
+    A small MLP adds it to the command token; recordings older than the preview have zeros there and
+    add nothing. Without it the policy knew only "left in 40 m": it under-steered where the lane bends
+    and turned in early."""
     torch, nn = _torch()
 
     class DriveFormer(nn.Module):
@@ -146,6 +152,11 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.time_proj = nn.Linear(16, d)
             self.state_proj = nn.Linear(state_dim, d)
             self.cmd_proj = nn.Linear(cmd_dim, d)
+            self.cmd_dim, self.route_dim = cmd_dim, route_dim
+            if route_dim:
+                self.route_proj = nn.Sequential(nn.Linear(route_dim, 128), nn.ReLU(), nn.Linear(128, d))
+                nn.init.zeros_(self.route_proj[2].weight)  # a warm start drives as before until it learns
+                nn.init.zeros_(self.route_proj[2].bias)
             self.queries = nn.Parameter(torch.randn(3, d) * 0.02)
             layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.1, batch_first=True, norm_first=True)
             self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
@@ -167,7 +178,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             return self.time_proj(torch.cat([a.sin(), a.cos()], dim=-1))
 
         def forward(self, img, ages, states, command, det=None):
-            """img (B, T, N, 15, feat_dim); ages (B, T) s; states (B, T, 12); command (B, 7);
+            """img (B, T, N, 15, feat_dim); ages (B, T) s; states (B, T, 12); command (B, 7 [+ route_dim]);
             det (B, T, N, 15, detail_dim): lamp-colour detail / 255 (``colour_tokens``; models with detail_dim)."""
             b, t, n, k, _ = img.shape
             dev = img.device
@@ -181,7 +192,11 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             te = self.time_embed(ages)  # (B, T, d)
             tok = tok + te[:, :, None, None, :] + self.type_emb.weight[0]
             st = self.state_proj(states) + te + self.type_emb.weight[1]
-            cm = self.cmd_proj(command) + self.type_emb.weight[2]
+            cm = self.cmd_proj(command[:, :self.cmd_dim]) + self.type_emb.weight[2]
+            if self.route_dim:
+                route = command[:, self.cmd_dim:self.cmd_dim + self.route_dim]
+                if route.shape[1] == self.route_dim:  # recordings without the preview: zeros, nothing added
+                    cm = cm + self.route_proj(route) * (route.abs().sum(1, keepdim=True) > 0)
             if self.detail_dim:  # the light reader's verdict rides with the route command
                 light = self.light(torch.cat([det.flatten(1), states[:, -1, :1]], 1))
                 cm = cm + self.light_proj(light.softmax(-1).detach())  # it learns from its label only

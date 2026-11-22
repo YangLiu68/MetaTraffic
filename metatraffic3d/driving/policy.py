@@ -82,6 +82,7 @@ def make_head(n_cams: int, state_dim: int = 12, cmd_dim: int = N_COMMANDS + 1, f
         def forward(self, feats, state, command):
             b = feats.shape[0]
             z = self.proj(feats + self.cam).reshape(b, -1)
+            command = command[:, :cmd_dim]  # the route preview that follows is not used by this baseline
             h = self.trunk(torch.cat([z, state, command], dim=1))
             out = self.branches(h).view(b, N_COMMANDS, 3 + N_GEARS)
             idx = command[:, :N_COMMANDS].argmax(1)
@@ -194,7 +195,7 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     feat_dim = ck.get("feat_dim", FEAT)
     if ck.get("arch") == "transformer":
         model = make_driveformer(ck["n_cams"], feat_dim=feat_dim, detail_dim=ck.get("detail", 0),
-                                 blind_wheel=bool(ck.get("blind_wheel")))
+                                 blind_wheel=bool(ck.get("blind_wheel")), route_dim=int(ck.get("route", 0)))
         load_weights(model, ck["model"])
         speed = drive == "speed" or (drive == "auto" and bool(ck.get("speed")))
         assert not speed or ck.get("speed"), f"{path} has no trained speed-target head"

@@ -20,6 +20,9 @@
    have no lamp colours (zeros); ``--detail-weight`` draws the ones that do more often.
    ``--blind-wheel`` hides the steering-wheel angle from the policy (it copied it instead of
    reading the road: ``transformer.make_driveformer``); a checkpoint trained so keeps it hidden.
+   ``--route`` lets the policy use the route preview that recordings since round 16 carry after the
+   route command (``env.route_preview``: the planned path ahead in the car's frame); older ones have
+   zeros there. ``--route-weight`` draws the recordings with a preview more often.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -36,6 +39,7 @@ import time
 
 import numpy as np
 
+from .env import CMD_DIM, N_CMD
 from .jpeg import decode
 from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, target_output
 
@@ -95,9 +99,12 @@ class Demos:
             n = len(z["state"])  # recordings older than the target-speed label have none (NaN)
             speed = z["speed"].astype(np.float32) if "speed" in z.files else np.full(n, np.nan, np.float32)
             jct = z["ctl"].astype(np.int64) if "ctl" in z.files else np.full(n, -1, np.int64)  # -1: not recorded
+            cmd = np.zeros((n, CMD_DIM), np.float32)  # recordings older than the route preview: zeros there
+            cmd[:, : z["command"].shape[1]] = z["command"]
             self.eps.append({"raw": cache_features(f, enc, cache_dir), "state": z["state"].astype(np.float32),
-                             "command": z["command"].astype(np.float32), "control": z["control"].astype(np.float32),
+                             "command": cmd, "control": z["control"].astype(np.float32),
                              "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip
+            self.eps[-1]["route"] = z["command"].shape[1] > N_CMD
             if detail and "colour" in z.files:  # lamp colours (recordings older than them: zeros)
                 self.eps[-1]["det"] = z["colour"]
         self.items = np.array([(e, t) for e, ep in enumerate(self.eps) for t in range(len(ep["state"]))])
@@ -167,6 +174,10 @@ def main(argv=None) -> None:
                     help="with --detail: draw steps of recordings that have lamp colours this many times as often")
     ap.add_argument("--blind-wheel", action="store_true",
                     help="hide the steering-wheel angle from the policy (kept on when --init was trained so)")
+    ap.add_argument("--route", action="store_true",
+                    help="use the route preview in the command vector (kept on when --init was trained so)")
+    ap.add_argument("--route-weight", type=float, default=1.0,
+                    help="draw steps of recordings that have the route preview this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -219,7 +230,9 @@ def main(argv=None) -> None:
           f"peak memory {peak_memory_gb():.2f} GB", flush=True)  # fmt: skip
     n_cams = tr.eps[0]["feat"].shape[1]
     a.blind_wheel = a.blind_wheel or bool(init is not None and init.get("blind_wheel"))
-    model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel)
+    route_dim = CMD_DIM - N_CMD if a.route or (init is not None and init.get("route")) else 0
+    model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel,
+                              route_dim=route_dim)
              if a.arch == "transformer"
              else make_head(n_cams, feat_dim=a.pca)).to(dev)  # fmt: skip
     if init is not None:
@@ -290,13 +303,15 @@ def main(argv=None) -> None:
         return loss, m
 
     vidx = np.sort(np.random.default_rng(1).permutation(len(va.items))[:6000])  # fixed spread-out val subset
-    pick = None
-    if a.detail and a.detail_weight != 1.0:
-        coloured = np.array(["det" in ep for ep in tr.eps])[tr.items[:, 0]]
-        w = np.where(coloured, a.detail_weight, 1.0)
-        pick = w / w.sum()
-        print(f"recordings with lamp colours: {coloured.mean():.1%} of the steps, "
-              f"{(w * coloured).sum() / w.sum():.1%} of the draws", flush=True)
+    pick, w = None, np.ones(len(tr.items))
+    for on, key, mult, what in ((a.detail, "det", a.detail_weight, "lamp colours"),
+                                (route_dim, "route", a.route_weight, "the route preview")):
+        if on and mult != 1.0:
+            has = np.array([bool(ep.get(key)) if key == "route" else key in ep for ep in tr.eps])[tr.items[:, 0]]
+            w = w * np.where(has, mult, 1.0)
+            pick = w / w.sum()
+            print(f"recordings with {what}: {has.mean():.1%} of the steps, {(pick * has).sum():.1%} of the draws",
+                  flush=True)
     log, best = [], (1e9, None)
     for epoch in range(a.epochs):
         model.train()
@@ -344,6 +359,7 @@ def main(argv=None) -> None:
                     "feat_dim": a.pca, "pca_mean": pca.mean, "pca_comp": pca.comp, "pca_explained": pca.explained,
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
                     "target": a.speed_target, "detail": DETAIL if a.detail else 0, "blind_wheel": a.blind_wheel,
+                    "route": route_dim,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

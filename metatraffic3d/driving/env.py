@@ -37,6 +37,7 @@ from ..backends.mujoco.runtime import WEATHERS, MujocoCity
 from ..backends.mujoco.scene import VehicleSlots
 from ..backends.mujoco.vehicle import GEARS, EgoCar
 from ..config import SimConfig
+from ..geometry import Polyline
 from ..traffic.demand import demand_weights
 from ..traffic.events import IncidentManager
 from ..traffic.flood import DEEP, GEYSER_RADIUS, STALL, WADE_SPEED, box_distance
@@ -50,6 +51,13 @@ COMMANDS = ("follow", "left", "right", "straight", "uturn", "arrive")
 DEFAULT_CAMERAS = ("front_main", "pillar_left", "pillar_right", "rear")
 CONTROL_AHEAD = ("none", "green", "yellow", "red", "stop")  # labels of ``DrivingEnv.control_ahead``
 NO_ROUTE = 1e4  # "remaining distance" when no route to the destination exists
+# Route preview (what a navigation map shows): points of the planned path this many metres ahead of
+# the point nearest the front bumper, in the car's frame (forward, left) / ROUTE_SCALE. They follow
+# the command one-hot and the distance to the junction in ``obs["command"]``.
+ROUTE_AHEAD = (2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0)
+ROUTE_SCALE = 20.0
+N_CMD = len(COMMANDS) + 1  # command one-hot + distance: what the command vector held before the preview
+CMD_DIM = N_CMD + 2 * len(ROUTE_AHEAD)
 WEATHER_P = {"clear": 0.4, "overcast": 0.15, "dusk": 0.12, "night": 0.13, "rain": 0.12, "fog": 0.08}
 # Each penalty outweighs the time that breaking the rule saves: a full stop at a stop sign delays
 # ~3 reward of progress, waiting out a red light up to ~9 (gamma 0.99), creeping through a
@@ -114,7 +122,7 @@ class DrivingEnv:
         return spaces.Dict({
             "images": spaces.Box(0, 255, (len(self.cameras), h, w, 3), np.uint8),
             "state": spaces.Box(-np.inf, np.inf, (12,), np.float32),
-            "command": spaces.Box(0, 1, (len(COMMANDS) + 1,), np.float32),
+            "command": spaces.Box(-np.inf, np.inf, (CMD_DIM,), np.float32),
         })  # fmt: skip
 
     @property
@@ -441,10 +449,35 @@ class DrivingEnv:
         state[10] = math.sin(st.pitch)
         state[11] = float(st.shifting)
         cmd, dist = self.tracker.command()
-        command = np.zeros(len(COMMANDS) + 1, np.float32)
+        command = np.zeros(CMD_DIM, np.float32)
         command[COMMANDS.index(cmd)] = 1.0
-        command[-1] = min(dist / 100.0, 1.0)
+        command[N_CMD - 1] = min(dist / 100.0, 1.0)
+        command[N_CMD:] = self.route_preview(st)
         return {"images": np.stack([imgs[n] for n in self.cameras]), "state": state, "command": command}
+
+    def route_preview(self, st=None) -> np.ndarray:
+        """The planned path ahead in the car's frame: (forward, left) / ROUTE_SCALE of the points
+        ``ROUTE_AHEAD`` metres along it from the point nearest the front bumper, flattened (zeros when
+        the car is on no lane). Past the end of the known path it continues straight."""
+        out = np.zeros(2 * len(ROUTE_AHEAD), np.float32)
+        v = self.tracker.veh
+        if v is None or v.removed or v.state != "drive":
+            return out
+        st = st if st is not None else self.car.state(self.dt)
+        pl = Polyline(self.tracker.path_ahead(60.0))
+        c, s_ = math.cos(st.yaw), math.sin(st.yaw)
+        half = self.tracker.length / 2
+        s0, _ = pl.project((st.x + c * half, st.y + s_ * half))
+        for i, d in enumerate(ROUTE_AHEAD):
+            px, py = pl.point_at(s0 + d)
+            extra = s0 + d - pl.length
+            if extra > 0:
+                h = pl.end_heading
+                px, py = px + math.cos(h) * extra, py + math.sin(h) * extra
+            dx, dy = px - st.x, py - st.y
+            out[2 * i] = (c * dx + s_ * dy) / ROUTE_SCALE
+            out[2 * i + 1] = (-s_ * dx + c * dy) / ROUTE_SCALE
+        return out
 
     def _info(self, expert) -> dict:
         st = self.car.state(self.dt)
