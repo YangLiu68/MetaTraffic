@@ -56,6 +56,7 @@ NO_ROUTE = 1e4  # "remaining distance" when no route to the destination exists
 # the command one-hot and the distance to the junction in ``obs["command"]``.
 ROUTE_AHEAD = (2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0)
 ROUTE_SCALE = 20.0
+EGO_LENGTH = 4.6  # m (EgoTracker's): the preview starts at the front bumper
 N_CMD = len(COMMANDS) + 1  # command one-hot + distance: what the command vector held before the preview
 CMD_DIM = N_CMD + 2 * len(ROUTE_AHEAD)
 WEATHER_P = {"clear": 0.4, "overcast": 0.15, "dusk": 0.12, "night": 0.13, "rain": 0.12, "fog": 0.08}
@@ -92,7 +93,7 @@ class DrivingEnv:
         self.sim.height = self.world.terrain.height
         self.incidents = IncidentManager(self.sim, seed, floods=floods) if incidents else None
         self.sim.incidents = self.incidents
-        self.tracker = EgoTracker(self.sim)
+        self.tracker = EgoTracker(self.sim, EGO_LENGTH)
         road = self.world.roads
         shapely.prepare(road)
         self.tracker.road = road

@@ -22,7 +22,9 @@
    reading the road: ``transformer.make_driveformer``); a checkpoint trained so keeps it hidden.
    ``--route`` lets the policy use the route preview that recordings since round 16 carry after the
    route command (``env.route_preview``: the planned path ahead in the car's frame); older ones have
-   zeros there. ``--route-weight`` draws the recordings with a preview more often.
+   zeros there. ``--route-weight`` draws the recordings with a preview more often. ``--route-steer``
+   steers by the autopilot's pure pursuit on that preview plus a learned correction
+   (``transformer.make_driveformer``); the steering loss then counts only where there is a preview.
    Below ``control.STOP_DOMAIN`` m/s a yes/no output learns whether the autopilot stops
    (``--stop-weight``): waiting at a stop line its target speed sits just inside cruise control's
    hold band, and a regressed target spills over it and creeps across the line.
@@ -182,6 +184,9 @@ def main(argv=None) -> None:
                     help="hide the steering-wheel angle from the policy (kept on when --init was trained so)")
     ap.add_argument("--route", action="store_true",
                     help="use the route preview in the command vector (kept on when --init was trained so)")
+    ap.add_argument("--route-steer", action="store_true",
+                    help="steer by pure pursuit on the route preview plus a learned correction (implies --route; "
+                         "kept on when --init was trained so); steering is learned on recordings with the preview")
     ap.add_argument("--route-weight", type=float, default=1.0,
                     help="draw steps of recordings that have the route preview this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
@@ -236,16 +241,21 @@ def main(argv=None) -> None:
           f"peak memory {peak_memory_gb():.2f} GB", flush=True)  # fmt: skip
     n_cams = tr.eps[0]["feat"].shape[1]
     a.blind_wheel = a.blind_wheel or bool(init is not None and init.get("blind_wheel"))
-    route_dim = CMD_DIM - N_CMD if a.route or (init is not None and init.get("route")) else 0
+    a.route_steer = a.route_steer or bool(init is not None and init.get("route_steer"))
+    route_dim = CMD_DIM - N_CMD if a.route or a.route_steer or (init is not None and init.get("route")) else 0
     stop_head = a.arch == "transformer" and tr.has_speed and a.stop_weight > 0  # drives with it (policy.py)
     model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel,
-                              route_dim=route_dim)
+                              route_dim=route_dim, route_steer=a.route_steer)
              if a.arch == "transformer"
              else make_head(n_cams, feat_dim=a.pca)).to(dev)  # fmt: skip
     if init is not None:
         assert init["arch"] == a.arch, f"--init is a {init['arch']} checkpoint"
         if a.arch == "transformer":
             load_weights(model, init["model"])
+            if model.route_steer and not init.get("route_steer"):
+                with torch.no_grad():  # its steering output becomes a correction: start from pure pursuit
+                    model.act_head.weight[0].zero_()
+                    model.act_head.bias[0].zero_()
         else:
             model.load_state_dict(init["model"])
     n_params = sum(p.numel() for p in model.parameters())
@@ -277,7 +287,14 @@ def main(argv=None) -> None:
             mean, gl, chunk, _ = model(img, tt["ages"], states, tt["cmd"], tt.get("det"))
         else:
             mean, gl, _ = model(img, tt["states"], tt["cmd"])
-        loss, m = bc_loss(mean, gl, tt["ctl"], tt["gear"], w_ctl, w_gear, pedal_logits=model.last_pedal_logits)
+        has_route = (tt["cmd"][:, N_CMD:].abs().sum(1) > 0).float()
+        steer_mask = has_route if a.arch == "transformer" and model.route_steer else None
+        loss, m = bc_loss(mean, gl, tt["ctl"], tt["gear"], w_ctl, w_gear, pedal_logits=model.last_pedal_logits,
+                          steer_mask=steer_mask)
+        if not train and steer_mask is not None:  # pure pursuit alone vs with the learned correction
+            m["n_route"] = float(has_route.sum())
+            m["err_pursuit"] = float(((model.last_pursuit - tt["ctl"][:, 0]).abs() * has_route).sum())
+            m["err_route_steer"] = float(((mean[:, 0] - tt["ctl"][:, 0]).abs() * has_route).sum())
         if not train:  # counts for the rare decisions (turned into rates per epoch)
             shift = tt["gear"] != now[:, 2:9].argmax(1)
             moving_brake = (tt["ctl"][:, 2] > 0.1) & (now[:, 0] * 15.0 > 1.0)
@@ -359,7 +376,7 @@ def main(argv=None) -> None:
                 nb += 1
         counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed",
                                               "n_jct", "hit_jct", "n_red", "hit_red", "n_hold", "hit_hold",
-                                              "n_go", "hit_go")}  # fmt: skip
+                                              "n_go", "hit_go", "n_route", "err_pursuit", "err_route_steer")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
@@ -368,6 +385,8 @@ def main(argv=None) -> None:
                "control_acc": counts["hit_jct"] / max(counts["n_jct"], 1.0), "red_recall": counts["hit_red"] / max(counts["n_red"], 1.0),
                "n_red": int(counts["n_red"]),
                "hold_recall": counts["hit_hold"] / max(counts["n_hold"], 1.0), "n_hold": int(counts["n_hold"]),
+               "pursuit_l1": counts["err_pursuit"] / max(counts["n_route"], 1.0),
+               "route_steer_l1": counts["err_route_steer"] / max(counts["n_route"], 1.0), "n_route": int(counts["n_route"]),
                "go_recall": counts["hit_go"] / max(counts["n_go"], 1.0), "n_go": int(counts["n_go"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
@@ -383,7 +402,7 @@ def main(argv=None) -> None:
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
                     "target": a.speed_target, "detail": DETAIL if a.detail else 0, "blind_wheel": a.blind_wheel,
                     "stop_head": stop_head,
-                    "route": route_dim,
+                    "route": route_dim, "route_steer": a.route_steer,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

@@ -112,7 +112,7 @@ def colour_tokens(images: np.ndarray) -> np.ndarray:
 
 def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int = 8, state_dim: int = 12,
                      cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0,
-                     blind_wheel: bool = False, route_dim: int = 0):  # fmt: skip
+                     blind_wheel: bool = False, route_dim: int = 0, route_steer: bool = False):  # fmt: skip
     """``blind_wheel``: hide the steering-wheel angle (state[9]) from the policy. The expert steers
     smoothly, so the angle the wheel already has predicts the next steering label well, and a model
     that sees it leans on it: d14 moved its steering 0.4 per unit of wheel angle given and, in bends
@@ -123,7 +123,14 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
     (``env.route_preview``: the planned path ahead in the car's frame, as a navigation map shows it).
     A small MLP adds it to the command token; recordings older than the preview have zeros there and
     add nothing. Without it the policy knew only "left in 40 m": it under-steered where the lane bends
-    and turned in early."""
+    and turned in early.
+
+    ``route_steer``: steer by the autopilot's own pure pursuit on the route preview (``route_pursuit``)
+    plus a learned correction, tanh(atanh(pursuit) + output). Pure pursuit on the preview alone matches
+    the autopilot's steering labels to 0.017 (mean error; 0.04 in bends), while d16, which had the
+    preview as an input, stayed at 0.07 and steered bends at half the label: it barely used it. The
+    cameras are left with what the map cannot know: lane changes around fountains, closures and
+    stopped cars. Where there is no preview (older recordings) the pursuit term is 0."""
     torch, nn = _torch()
 
     class DriveFormer(nn.Module):
@@ -170,6 +177,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.log_std = nn.Parameter(torch.full((3,), -1.6))
             self.n_cams = n_cams
             self.blind_wheel = blind_wheel
+            self.route_steer = route_steer and route_dim > 0
             keep = torch.ones(state_dim)
             keep[WHEEL] = 0.0
             self.register_buffer("state_keep", keep, persistent=False)
@@ -218,7 +226,12 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             out = self.act_head(qa)
             raw = out[:, :3]
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
-            mean = torch.stack([torch.tanh(raw[:, 0]), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
+            steer = raw[:, 0]
+            if self.route_steer:  # a correction to pure pursuit on the route preview
+                base = route_pursuit(command[:, self.cmd_dim:self.cmd_dim + self.route_dim], states[:, -1, 0] * 15.0)
+                self.last_pursuit = base
+                steer = steer + torch.atanh(base.clamp(-0.995, 0.995))
+            mean = torch.stack([torch.tanh(steer), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
             self.last_speed = self.speed_head(qa).squeeze(-1)  # speed target (see target_output)
             self.last_hold = self.hold_head(qa).squeeze(-1)  # below control.STOP_DOMAIN: stop (> 0) or go
             # logits over N_CONTROL: the light reader's where there is one, else an auxiliary probe
@@ -245,6 +258,37 @@ def target_output(v_ref, speed, target: str = "accel"):
     if target == "speed":
         return v_ref / SPEED_SCALE
     return ((v_ref - speed) / LOOK).clamp(-8.0, 2.5) / ACCEL_SCALE
+
+
+def route_pursuit(route, speed):
+    """The autopilot's pure-pursuit steering (``ExpertDriver._steer``) on the route preview: ``route``
+    (B, 14) as ``env.route_preview`` gives it (points ``ROUTE_AHEAD`` m along the path past the front
+    bumper, car frame, / ``ROUTE_SCALE``), ``speed`` (B,) m/s -> steering (B,) in [-1, 1]; 0 where the
+    preview is all zeros. Look-ahead 4 + 0.55 v m (5-22) from the rear axle, as the autopilot's."""
+    torch, _ = _torch()
+    from ..backends.mujoco.vehicle import STEER_MAX, WHEEL_BASE
+    from .env import EGO_LENGTH, ROUTE_AHEAD, ROUTE_SCALE
+
+    b = route.shape[0]
+    if route.shape[1] < 2 * len(ROUTE_AHEAD):
+        return torch.zeros(b, device=route.device)
+    pts = route[:, : 2 * len(ROUTE_AHEAD)].reshape(b, -1, 2) * ROUTE_SCALE
+    ahead = torch.tensor(ROUTE_AHEAD, device=route.device, dtype=route.dtype)
+    ld = (4.0 + 0.55 * speed.abs()).clamp(5.0, 22.0)
+    d = ld - (EGO_LENGTH / 2 + WHEEL_BASE / 2)  # arc past the bumper of the point ld past the rear axle
+    i = torch.searchsorted(ahead, d.contiguous()).clamp(1, len(ROUTE_AHEAD) - 1)
+    w = ((d - ahead[i - 1]) / (ahead[i] - ahead[i - 1]))[:, None]
+    rows = torch.arange(b, device=route.device)
+    tgt = pts[rows, i - 1] + w * (pts[rows, i] - pts[rows, i - 1])  # linear between the points
+    a0, a1, a2 = (float(x) for x in ROUTE_AHEAD[:3])  # below the first point (slow, tight turns): a parabola
+    x = d[:, None]
+    quad = (pts[:, 0] * ((x - a1) * (x - a2) / ((a0 - a1) * (a0 - a2))) + pts[:, 1] * ((x - a0) * (x - a2) / ((a1 - a0) * (a1 - a2)))
+            + pts[:, 2] * ((x - a0) * (x - a1) / ((a2 - a0) * (a2 - a1))))  # fmt: skip
+    tgt = torch.where(x < a0, quad, tgt)
+    alpha = torch.atan2(tgt[:, 1], tgt[:, 0] + WHEEL_BASE / 2)
+    delta = torch.atan2(2 * WHEEL_BASE * torch.sin(alpha), ld)
+    has = (route.abs().sum(1) > 0).to(route.dtype)
+    return (delta / STEER_MAX).clamp(-1.0, 1.0) * has
 
 
 def target_speed(out: float, speed: float, target: str = "accel") -> float:

@@ -329,3 +329,46 @@ def test_stop_output_is_new_and_older_checkpoints_still_load():
     with torch.no_grad():
         fresh(img, ages, torch.zeros(b, t, 12), torch.zeros(b, 7))
     assert fresh.last_hold.shape == (b,)
+
+
+def test_route_pursuit_is_the_autopilots_steering_on_the_preview():
+    """Pure pursuit on the 7 preview points reproduces ExpertDriver._steer on the full path (bends of
+    10-40 m radius starting beside the car, both ways, from walking pace to 50 km/h); the correction
+    starts at 0."""
+    from types import SimpleNamespace
+
+    from metatraffic3d.driving.env import EGO_LENGTH, ROUTE_AHEAD, ROUTE_SCALE
+    from metatraffic3d.driving.expert import ExpertDriver
+    from metatraffic3d.driving.transformer import route_pursuit
+    from metatraffic3d.geometry import Polyline
+
+    biggest = 0.0
+    for radius in (10.0, 20.0, 40.0):
+        for side in (1.0, -1.0):
+            straight = [(x, 0.0) for x in np.linspace(-15.0, 0.0, 30)]  # the bend starts beside the car
+            th = np.linspace(0.0, 1.6, 120)
+            arc = [(radius * np.sin(t), side * radius * (1 - np.cos(t))) for t in th[1:]]
+            path = np.array(straight + arc)
+            pl = Polyline(path)
+            s0, _ = pl.project((EGO_LENGTH / 2, 0.0))
+            route = np.concatenate([pl.point_at(s0 + d) for d in ROUTE_AHEAD]) / ROUTE_SCALE
+            for v in (1.0, 6.0, 14.0):
+                want = ExpertDriver._steer(None, SimpleNamespace(x=0.0, y=0.0, yaw=0.0, speed=v), path)
+                got = route_pursuit(torch.tensor(route[None], dtype=torch.float32), torch.tensor([v]))
+                assert float(got[0]) == pytest.approx(want, abs=0.04), (radius, side, v)
+                biggest = max(biggest, abs(want))
+    assert biggest > 0.3  # (real bends, not only straights)
+    assert float(route_pursuit(torch.zeros(1, 14), torch.tensor([5.0]))[0]) == 0.0  # no preview: no pursuit
+
+    torch.manual_seed(0)
+    m = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True).eval()
+    torch.nn.init.zeros_(m.act_head.weight)
+    torch.nn.init.zeros_(m.act_head.bias)
+    b, t = 2, 4
+    cmd = torch.zeros(b, 21)
+    cmd[:, 7:] = torch.tensor(route, dtype=torch.float32)
+    states = torch.zeros(b, t, 12)
+    states[..., 0] = 6.0 / 15.0
+    with torch.no_grad():
+        mean = m(torch.randn(b, t, 2, 15, 16), torch.zeros(b, t), states, cmd)[0]
+    assert torch.allclose(mean[:, 0], m.last_pursuit, atol=1e-3)  # a zero correction steers by pure pursuit
