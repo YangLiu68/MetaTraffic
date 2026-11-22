@@ -47,7 +47,7 @@ WHEEL = 9  # index of the steering-wheel angle in the state vector (env._observe
 # parts missing from older checkpoints (they start untrained): the speed target, the junction-control
 # probe, the detail-token projection and the light reader with its input to the policy (both
 # projections start at zero, so a warm start drives as before)
-NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.", "route_proj.")
+NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.", "route_proj.", "hold_head.")
 
 
 def _torch():
@@ -163,6 +163,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.norm = nn.LayerNorm(d)
             self.act_head = nn.Linear(d, 3 + n_gears)
             self.speed_head = nn.Linear(d, 1)
+            self.hold_head = nn.Linear(d, 1)  # slow or stopped: does the autopilot stop here? (logit; control.py)
             self.ctl_head = nn.Linear(d, N_CONTROL)  # auxiliary: what the next junction asks for (light colour / stop)
             self.chunk_head = nn.Linear(d, HORIZON * 3)
             self.value_head = nn.Sequential(nn.Linear(d, 128), nn.ReLU(), nn.Linear(128, 1))
@@ -219,6 +220,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
             mean = torch.stack([torch.tanh(raw[:, 0]), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
             self.last_speed = self.speed_head(qa).squeeze(-1)  # speed target (see target_output)
+            self.last_hold = self.hold_head(qa).squeeze(-1)  # below control.STOP_DOMAIN: stop (> 0) or go
             # logits over N_CONTROL: the light reader's where there is one, else an auxiliary probe
             self.last_ctl = light if self.detail_dim else self.ctl_head(qa)
             ch = self.chunk_head(qc).view(b, HORIZON, 3)
@@ -233,9 +235,13 @@ def target_output(v_ref, speed, target: str = "accel"):
 
     "accel": the acceleration the target asks for, (v_ref - speed) / LOOK. "speed": the target
     speed itself, which is nearly the current speed on almost every step: a model trained on it
-    copies its speedometer (it never slows for a red light, and once stopped it stays stopped)."""
-    from .control import LOOK
+    copies its speedometer (it never slows for a red light, and once stopped it stays stopped).
+    Where cruise control held the autopilot at standstill the target is 0, what it drove with
+    (``control.held``), so the policy learns a clear stop rather than the 0.16 m/s next to the edge
+    of the hold band."""
+    from .control import LOOK, held
 
+    v_ref = held(v_ref, speed)
     if target == "speed":
         return v_ref / SPEED_SCALE
     return ((v_ref - speed) / LOOK).clamp(-8.0, 2.5) / ACCEL_SCALE
@@ -303,8 +309,9 @@ class TransformerRunner:
     """Callable policy for the env with its own frame history (call ``reset()`` per episode)."""
 
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
-                 one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0) -> None:  # fmt: skip
-        from .control import SpeedDriver
+                 one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0,
+                 hold: float | None = None, stop_head: bool = False) -> None:  # fmt: skip
+        from .control import HOLD, SpeedDriver
 
         self.model = model.to(encoder.dev).eval()
         self.enc = encoder
@@ -313,7 +320,9 @@ class TransformerRunner:
         self.one_pedal = one_pedal  # keep only the larger pedal (policy.pick_one_pedal)
         self.speed = speed  # "accel" / "speed": drive with the speed target through cruise control (control.py)
         self.turn_cap = turn_cap  # m/s: hand-written cap on the target speed near a turn (0 = off; see turn_capped)
-        self.cruise = SpeedDriver(DT)
+        self.hold = HOLD if hold is None else hold  # m/s: cruise control's hold band (control.POLICY_HOLD)
+        self.stop_head = stop_head  # slow or stopped, the yes/no stop output decides (control.STOP_DOMAIN)
+        self.cruise = SpeedDriver(DT, self.hold)
         self.reset()
 
     def reset(self) -> None:
@@ -350,7 +359,15 @@ class TransformerRunner:
 
         ctl = mean[0].cpu().numpy().astype(np.float32)
         if self.speed:
-            self.v_ref = target_speed(float(self.model.last_speed[0]), float(obs["state"][0]) * 15.0, self.speed)
+            from .control import HOLD_SPEED, POLICY_GO, STOP_DOMAIN
+
+            v = float(obs["state"][0]) * 15.0
+            self.v_ref = target_speed(float(self.model.last_speed[0]), v, self.speed)
+            if self.stop_head and v < STOP_DOMAIN:
+                if float(self.model.last_hold[0]) > 0.0:
+                    self.v_ref = 0.0
+                elif v < HOLD_SPEED:
+                    self.v_ref = max(self.v_ref, POLICY_GO)
             if self.turn_cap:
                 self.v_ref = turn_capped(self.v_ref, obs["command"], self.turn_cap)
             throttle, brake, gear = self.cruise(self.v_ref, obs["state"])

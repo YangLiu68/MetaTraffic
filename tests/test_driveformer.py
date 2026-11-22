@@ -190,6 +190,27 @@ def test_speed_target_round_trip_and_why_it_is_an_acceleration():
     assert float(target_output(v_ref, speed, "accel")[4]) * 2.0 < -6.0  # the braking it must see
 
 
+def test_waiting_at_the_line_is_learned_as_a_stop_and_held_with_slack():
+    """At a red light the autopilot asks for ~0.16 m/s and cruise control holds it (band 0.2 m/s).
+    Learned as-is, a 0.05 m/s overshoot releases the brake and the policy creeps over the line."""
+    from metatraffic3d.driving.control import HOLD, POLICY_HOLD, SpeedControl, held
+    from metatraffic3d.driving.transformer import target_output, target_speed
+
+    speed = torch.tensor([0.0, 0.3, 0.8, 0.0, 0.0])
+    v_ref = torch.tensor([0.16, 0.1, 0.1, 0.9, 0.25])  # waiting, stopping, slowing, moving off, inching up
+    assert held(v_ref, speed).tolist() == pytest.approx([0.0, 0.0, 0.1, 0.9, 0.25])
+    out = target_output(v_ref, speed, "accel")
+    assert target_speed(float(out[0]), 0.0) == 0.0  # the wait is a stop, not 0.16 m/s
+    assert target_speed(float(out[3]), 0.0) == pytest.approx(0.9)  # moving off is untouched
+    ctl, wide = SpeedControl(), SpeedControl(POLICY_HOLD)
+    throttle, brake = ctl(0.21, 0.0, 0.0, 0.1)
+    assert throttle > 0.0 and brake == 0.0  # 0.05 m/s too much: the brake lets go
+    assert wide(0.21, 0.0, 0.0, 0.1) == (0.0, 0.45)
+    assert wide(0.9, 0.0, 0.0, 0.1)[0] > 0.0  # it still moves off
+    assert wide(0.4, 0.7, 0.0, 0.1) != (0.0, 0.45)  # and the band only holds a car that is (nearly) stopped
+    assert HOLD < POLICY_HOLD < 0.8
+
+
 def test_detail_tokens_start_silent_and_learn():
     """A warm start that adds detail tokens drives exactly as before until training moves them."""
     from metatraffic3d.driving.transformer import load_weights
@@ -294,3 +315,17 @@ def test_colour_tokens_find_a_small_lamp_in_its_cell():
     assert red.argmax() == 3 * 4 + 3 and red.max() > 200 and np.sort(red.ravel())[-2] == 0
     green = c[1].reshape(15, 4, 3)[..., 1]
     assert green.argmax() == 5 * 4 + 2 and green.max() > 100
+
+
+def test_stop_output_is_new_and_older_checkpoints_still_load():
+    from metatraffic3d.driving.transformer import load_weights
+
+    m = make_driveformer(n_cams=2, feat_dim=16).eval()
+    old = {k: v for k, v in m.state_dict().items() if not k.startswith("hold_head")}
+    fresh = make_driveformer(n_cams=2, feat_dim=16).eval()
+    load_weights(fresh, old)  # a checkpoint from before the stop output: only that head starts untrained
+    b, t = 3, 4
+    img, ages = torch.randn(b, t, 2, 15, 16), torch.zeros(b, t)
+    with torch.no_grad():
+        fresh(img, ages, torch.zeros(b, t, 12), torch.zeros(b, 7))
+    assert fresh.last_hold.shape == (b,)

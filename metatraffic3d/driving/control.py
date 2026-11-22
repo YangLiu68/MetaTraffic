@@ -18,12 +18,30 @@ import numpy as np
 from ..backends.mujoco.vehicle import GEARS, auto_gear
 
 LOOK = 0.6  # s: the target speed is the speed the driver wants this far ahead (v + a * LOOK)
+HOLD = 0.2  # m/s: a target below this, with the car below HOLD_SPEED, holds the brake at standstill
+HOLD_SPEED = 0.6
+# Waiting at a stop line the autopilot asks for about 0.16 m/s (its car-following model would close
+# the last half metre to the line) and is held by the 0.2 m/s band. A policy regressing that target
+# lands anywhere within its error (~0.4 m/s) of it, and above 0.2 m/s the brake lets go and it
+# creeps over the line. So whether to stop is a separate yes/no output (DriveFormer ``hold_head``,
+# trained below STOP_DOMAIN m/s on ``v_ref < HOLD``); moving off, the autopilot asks for 0.8 m/s
+# or more (median), and a policy that decided to go asks for at least POLICY_GO.
+STOP_DOMAIN = 2.0  # m/s
+POLICY_GO = 0.5  # m/s
+POLICY_HOLD = 0.5  # m/s: a wider hold band, for policies without the yes/no output (evaluate --hold)
+
+
+def held(v_ref, speed):
+    """The target the autopilot effectively drives with: 0 where cruise control holds the brake
+    (``v_ref`` and ``speed`` are tensors or arrays of the same shape)."""
+    return v_ref * ~((v_ref < HOLD) & (speed < HOLD_SPEED))
 
 
 class SpeedControl:
     """PI speed controller with hill feed-forward; ``reset()`` at the start of every episode."""
 
-    def __init__(self) -> None:
+    def __init__(self, hold: float = HOLD) -> None:
+        self.hold = hold  # m/s: hold band (``HOLD`` for the autopilot, ``POLICY_HOLD`` for learned targets)
         self.reset()
 
     def reset(self) -> None:
@@ -34,7 +52,7 @@ class SpeedControl:
         driver wants (the autopilot knows it from its car-following model); without it, the one
         the target implies, (v_ref - speed) / LOOK."""
         err = v_ref - speed
-        if v_ref < 0.2 and speed < 0.6:
+        if v_ref < self.hold and speed < HOLD_SPEED:
             self.integral = 0.0
             return 0.0, 0.45  # hold at standstill
         a = err / LOOK if accel is None else accel
@@ -51,9 +69,9 @@ class SpeedDriver:
     """An agent's target speed -> pedals and gear, from its observation's state vector alone
     (speed, gear and slope: ``DrivingEnv._observe``)."""
 
-    def __init__(self, dt: float = 0.1) -> None:
+    def __init__(self, dt: float = 0.1, hold: float = HOLD) -> None:
         self.dt = dt
-        self.ctl = SpeedControl()
+        self.ctl = SpeedControl(hold)
         self.reset()
 
     def reset(self) -> None:

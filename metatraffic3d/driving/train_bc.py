@@ -23,6 +23,9 @@
    ``--route`` lets the policy use the route preview that recordings since round 16 carry after the
    route command (``env.route_preview``: the planned path ahead in the car's frame); older ones have
    zeros there. ``--route-weight`` draws the recordings with a preview more often.
+   Below ``control.STOP_DOMAIN`` m/s a yes/no output learns whether the autopilot stops
+   (``--stop-weight``): waiting at a stop line its target speed sits just inside cruise control's
+   hold band, and a regressed target spills over it and creeps across the line.
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -39,6 +42,7 @@ import time
 
 import numpy as np
 
+from .control import HOLD, HOLD_SPEED, STOP_DOMAIN
 from .env import CMD_DIM, N_CMD
 from .jpeg import decode
 from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, target_output
@@ -167,6 +171,8 @@ def main(argv=None) -> None:
                     help="add lamp-colour detail to the image tokens (transformer.colour_tokens): small lights")
     ap.add_argument("--control-weight", type=float, default=0.5,
                     help="weight of the auxiliary loss: what the next junction asks for (light colour / stop)")
+    ap.add_argument("--stop-weight", type=float, default=1.0,
+                    help="weight of the yes/no stop output below control.STOP_DOMAIN m/s (0 = not trained)")
     ap.add_argument("--speed-target", choices=["accel", "speed"], default="accel",
                     help="what the speed-target output learns (see transformer.target_output)")
     ap.add_argument("--light-lr", type=float, default=10.0, help="learning-rate multiple of the light reader")
@@ -231,6 +237,7 @@ def main(argv=None) -> None:
     n_cams = tr.eps[0]["feat"].shape[1]
     a.blind_wheel = a.blind_wheel or bool(init is not None and init.get("blind_wheel"))
     route_dim = CMD_DIM - N_CMD if a.route or (init is not None and init.get("route")) else 0
+    stop_head = a.arch == "transformer" and tr.has_speed and a.stop_weight > 0  # drives with it (policy.py)
     model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel,
                               route_dim=route_dim)
              if a.arch == "transformer"
@@ -291,6 +298,19 @@ def main(argv=None) -> None:
                 if not train:
                     m["n_speed"] = float(known.sum())
                     m["err_speed"] = float((err * known.float()).sum())
+                v_now = now[:, 0] * 15.0
+                slow = known & (v_now < STOP_DOMAIN)
+                if a.stop_weight > 0 and slow.any():  # slow or stopped: does the autopilot stop here?
+                    stop = (torch.nan_to_num(tt["speed"]) < HOLD).float()
+                    bce = torch.nn.functional.binary_cross_entropy_with_logits(model.last_hold, stop, reduction="none")
+                    loss = loss + a.stop_weight * (bce * slow.float()).sum() / slow.sum()
+                    if not train:  # at a standstill, where it decides between holding and moving off
+                        still = known & (v_now < HOLD_SPEED)
+                        said = model.last_hold > 0.0
+                        m["n_hold"] = float((still & (stop > 0)).sum())
+                        m["hit_hold"] = float((still & (stop > 0) & said).sum())
+                        m["n_go"] = float((still & (stop == 0)).sum())
+                        m["hit_go"] = float((still & (stop == 0) & ~said).sum())
             seen = tt["jct"] >= 0
             if seen.any() and a.control_weight > 0:  # what the next junction asks for, where recorded
                 ce = torch.nn.functional.cross_entropy(model.last_ctl, tt["jct"].clamp(min=0), reduction="none")
@@ -338,7 +358,8 @@ def main(argv=None) -> None:
                     vm[k] = vm.get(k, 0.0) + v
                 nb += 1
         counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed",
-                                              "n_jct", "hit_jct", "n_red", "hit_red")}  # fmt: skip
+                                              "n_jct", "hit_jct", "n_red", "hit_red", "n_hold", "hit_hold",
+                                              "n_go", "hit_go")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
@@ -346,6 +367,8 @@ def main(argv=None) -> None:
                "target_l1": counts["err_speed"] / max(counts["n_speed"], 1.0), "n_speed": int(counts["n_speed"]),
                "control_acc": counts["hit_jct"] / max(counts["n_jct"], 1.0), "red_recall": counts["hit_red"] / max(counts["n_red"], 1.0),
                "n_red": int(counts["n_red"]),
+               "hold_recall": counts["hit_hold"] / max(counts["n_hold"], 1.0), "n_hold": int(counts["n_hold"]),
+               "go_recall": counts["hit_go"] / max(counts["n_go"], 1.0), "n_go": int(counts["n_go"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
             torch.mps.empty_cache()
@@ -359,6 +382,7 @@ def main(argv=None) -> None:
                     "feat_dim": a.pca, "pca_mean": pca.mean, "pca_comp": pca.comp, "pca_explained": pca.explained,
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
                     "target": a.speed_target, "detail": DETAIL if a.detail else 0, "blind_wheel": a.blind_wheel,
+                    "stop_head": stop_head,
                     "route": route_dim,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))

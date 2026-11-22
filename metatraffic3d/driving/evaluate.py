@@ -84,6 +84,8 @@ def main(argv=None) -> None:
     ap.add_argument("--two-pedals", action="store_true", help="use raw throttle and brake (no one-pedal rule)")
     ap.add_argument("--turn-cap", type=float, default=0.0,
                     help="speed-mode policies: cap the target speed at this many m/s within 25 m of a turn (0 = off)")
+    ap.add_argument("--hold", type=float, default=None,
+                    help="speed-mode policies: cruise control's hold band in m/s (default: the checkpoint's)")
     ap.add_argument("--scenario", choices=["standard", "rain", "flood"], default="standard",
                     help="rain: every episode rainy; flood: rain and a flooded street with manhole fountains on "
                          "every route")  # fmt: skip
@@ -91,7 +93,7 @@ def main(argv=None) -> None:
     options = {"standard": None, "rain": {"weather": "rain", "flood": False}, "flood": {"flood": True}}[a.scenario]
     from .policy import load_policy
 
-    drivers = {d: ("expert" if d == "expert" else load_policy(d, one_pedal=not a.two_pedals, turn_cap=a.turn_cap)) for d in a.drivers}
+    drivers = {d: ("expert" if d == "expert" else load_policy(d, one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:
         cfg = SimConfig()
