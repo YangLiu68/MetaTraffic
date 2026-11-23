@@ -121,3 +121,33 @@ def test_route_preview_moves_over_to_the_lane_the_turn_needs(small_world):
                 v = SimpleNamespace(on=LANE, conn=None, next_de=nxt_de, elem=lane.id, s=0.3 * lane.length)
                 assert EgoTracker.guided_path(SimpleNamespace(veh=v, net=net, path_ahead=lambda length: "plain")) == "plain"
     assert cases > 0
+
+
+def test_an_entry_without_a_grant_keeps_the_planned_turn(small_world):
+    """Run through a stop line on the planned turn, the ego is matched to that turn path, not to
+    whichever starts out nearest (they all start at the line); with no plan, the best fit."""
+    import functools
+    from types import SimpleNamespace
+
+    from metatraffic3d.driving.ego import EgoTracker
+
+    net = small_world.net
+    kept = n = 0
+    for lane in net.lanes:
+        cids = [c for cs in getattr(lane, "out_conns", {}).values() for c in cs]
+        if len(cids) < 2:
+            continue
+        node = net.connectors[cids[0]].node
+        for plan in cids:
+            path = net.connectors[plan].path
+            (fx, fy), yaw = path.point_at(1.0), path.heading_at(1.0)  # just past the line, on the planned turn
+            v = SimpleNamespace(conn=plan, next_de=None)
+            me = SimpleNamespace(veh=v, net=net)
+            me._best_connector = functools.partial(EgoTracker._best_connector, me)
+            got = EgoTracker._entry_connector(me, node, lane, fx, fy, yaw)
+            kept += got == plan
+            n += 1
+            v.conn = None
+            assert EgoTracker._entry_connector(me, node, lane, fx, fy, yaw) == me._best_connector(
+                node, lane.id, fx + np.cos(yaw) * 4.0, fy + np.sin(yaw) * 4.0)
+    assert n > 100 and kept > 0.99 * n  # (best fit 4 m on, as before: 69%)
