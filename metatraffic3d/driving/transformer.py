@@ -354,8 +354,9 @@ class TransformerRunner:
 
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
                  one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0,
-                 hold: float | None = None, stop_head: bool = False) -> None:  # fmt: skip
-        from .control import HOLD, SpeedDriver
+                 hold: float | None = None, stop_head: bool = False,
+                 stop_sign_wait: float | None = None) -> None:  # fmt: skip
+        from .control import HOLD, STOP_SIGN_WAIT, SpeedDriver, StopSign
 
         self.model = model.to(encoder.dev).eval()
         self.enc = encoder
@@ -367,6 +368,7 @@ class TransformerRunner:
         self.hold = HOLD if hold is None else hold  # m/s: cruise control's hold band (control.POLICY_HOLD)
         self.stop_head = stop_head  # slow or stopped, the yes/no stop output decides (control.STOP_DOMAIN)
         self.cruise = SpeedDriver(DT, self.hold)
+        self.stop_sign = StopSign(DT, STOP_SIGN_WAIT if stop_sign_wait is None else stop_sign_wait)
         self.reset()
 
     def reset(self) -> None:
@@ -374,6 +376,7 @@ class TransformerRunner:
         self.states: list = []
         self.details: list = []
         self.cruise.reset()
+        self.stop_sign.reset()
         self.v_ref = 0.0
 
     def __call__(self, obs: dict) -> dict:
@@ -407,8 +410,11 @@ class TransformerRunner:
 
             v = float(obs["state"][0]) * 15.0
             self.v_ref = target_speed(float(self.model.last_speed[0]), v, self.speed)
+            if self.stop_head:
+                sign = float(self.model.last_ctl[0].softmax(-1)[N_CONTROL - 1])  # the reader: a stop sign ahead
+                stop = self.stop_sign(float(self.model.last_hold[0]) > 0.0, v, sign)
             if self.stop_head and v < STOP_DOMAIN:
-                if float(self.model.last_hold[0]) > 0.0:
+                if stop:
                     self.v_ref = 0.0
                 elif v < HOLD_SPEED:
                     self.v_ref = max(self.v_ref, POLICY_GO)

@@ -186,7 +186,7 @@ class PolicyRunner:
 
 
 def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap: float = 0.0,
-                hold: float | None = None):
+                hold: float | None = None, stop_sign_wait: float | None = None):
     """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
 
     ``drive``: "speed" sets a speed target and leaves pedals and gear to cruise control
@@ -195,7 +195,8 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     autopilot's hand-written cap on the target speed near a turn (``transformer.turn_capped``).
     ``hold`` (m/s, speed mode only): cruise control's hold band (default ``control.HOLD``, the
     autopilot's). Checkpoints trained with the stop output (``"stop_head"``) decide with it when
-    slow or stopped (``control.STOP_DOMAIN``)."""
+    slow or stopped (``control.STOP_DOMAIN``), and move off after ``stop_sign_wait`` s standing at a
+    stop sign (default ``control.STOP_SIGN_WAIT``, 0 = off; ``control.StopSign``)."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
     from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer
@@ -211,7 +212,7 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
         assert not speed or ck.get("speed"), f"{path} has no trained speed-target head"
         target = (ck.get("target") or "speed") if speed else None  # (the first speed-mode checkpoints had no "target")
         return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target, turn_cap=turn_cap,
-                                 hold=hold, stop_head=bool(ck.get("stop_head")))
+                                 hold=hold, stop_head=bool(ck.get("stop_head")), stop_sign_wait=stop_sign_wait)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)

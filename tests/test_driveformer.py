@@ -331,6 +331,30 @@ def test_stop_output_is_new_and_older_checkpoints_still_load():
     assert fresh.last_hold.shape == (b,)
 
 
+def test_stop_sign_means_stop_then_go():
+    """Standing at a stop sign, a policy whose stop output keeps saying stop moves off after the wait,
+    and is not stopped again while it pulls away; at a red light, or rolling, it never is overruled."""
+    from metatraffic3d.driving.control import RELEASE_S, STOP_DOMAIN, STOP_SIGN_WAIT, StopSign
+
+    rule = StopSign(0.1)
+    n_wait = round(STOP_SIGN_WAIT / 0.1)
+    assert all(rule(True, 0.0, 0.99) for _ in range(n_wait - 1))  # stopping is still a stop
+    assert not rule(True, 0.0, 0.99)  # then it goes
+    assert not any(rule(True, 0.6, 0.99) for _ in range(round(RELEASE_S / 0.1) - 1))  # and keeps going
+    assert rule(True, 0.6, 0.99)  # (for RELEASE_S s at most)
+    rule.reset()
+    assert all(rule(True, 0.0, 0.99) for _ in range(n_wait - 1)) and not rule(True, 0.0, 0.99)
+    rule(True, STOP_DOMAIN + 1.0, 0.99)  # (the runner ignores the stop output this fast)
+    assert rule(True, 0.0, 0.99)  # pulled away, it obeys the stop output again
+    assert not rule(False, 0.0, 0.99)  # a go is a go
+    red = StopSign(0.1)
+    assert all(red(True, 0.0, 0.02) for _ in range(300))  # a red light: wait as long as it says
+    rolling = StopSign(0.1)
+    assert all(rolling(True, 0.5, 0.99) for _ in range(100))  # not yet stopped: stop first
+    off = StopSign(0.1, wait=0.0)
+    assert all(off(True, 0.0, 0.99) for _ in range(300))
+
+
 def test_route_pursuit_is_the_autopilots_steering_on_the_preview():
     """Pure pursuit on the 7 preview points reproduces ExpertDriver._steer on the full path (bends of
     10-40 m radius starting beside the car, both ways, from walking pace to 50 km/h); the correction

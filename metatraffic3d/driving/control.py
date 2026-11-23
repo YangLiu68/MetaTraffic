@@ -29,12 +29,43 @@ HOLD_SPEED = 0.6
 STOP_DOMAIN = 2.0  # m/s
 POLICY_GO = 0.5  # m/s
 POLICY_HOLD = 0.5  # m/s: a wider hold band, for policies without the yes/no output (evaluate --hold)
+STOP_SIGN_WAIT = 2.0  # s standing at a stop sign before a policy with the stop output moves off anyway
+STANDSTILL = 0.1  # m/s
+RELEASE_S = 5.0  # s
 
 
 def held(v_ref, speed):
     """The target the autopilot effectively drives with: 0 where cruise control holds the brake
     (``v_ref`` and ``speed`` are tensors or arrays of the same shape)."""
     return v_ref * ~((v_ref < HOLD) & (speed < HOLD_SPEED))
+
+
+class StopSign:
+    """The rule of the road on top of the yes/no stop output: at a stop sign, stop, then go.
+
+    The stop output sees the last 0.8 s, and a car standing at a stop sign looks the same before
+    and after it has stopped there. The autopilot hardly ever stands still at a sign (it only has
+    to get below 0.3 m/s within 4 m of the line, then goes unless something crosses), so standing at
+    one was learned from its waits for cross traffic, and d17 stood at a sign with nothing coming
+    until the episode ended. After ``wait`` s at a standstill with the light reader sure the junction
+    has a stop sign, the policy moves off, and it is not stopped again for RELEASE_S s or until it is
+    above STOP_DOMAIN. Call every step; ``reset()`` per episode; ``wait`` 0 turns it off."""
+
+    def __init__(self, dt: float = 0.1, wait: float = STOP_SIGN_WAIT) -> None:
+        self.dt, self.wait = dt, wait
+        self.reset()
+
+    def reset(self) -> None:
+        self.still = 0.0  # s at a standstill
+        self.release = 0.0  # s left during which the stop output is overruled
+
+    def __call__(self, stop: bool, speed: float, p_sign: float) -> bool:
+        """Whether to stop, given the stop output's verdict, the speed and the probability of a sign."""
+        self.still = self.still + self.dt if speed < STANDSTILL else 0.0
+        self.release = 0.0 if speed >= STOP_DOMAIN else max(self.release - self.dt, 0.0)
+        if self.wait > 0.0 and stop and p_sign > 0.5 and self.still >= self.wait - 1e-6:
+            self.release = RELEASE_S
+        return stop and self.release < 1e-6
 
 
 class SpeedControl:

@@ -86,6 +86,9 @@ def main(argv=None) -> None:
                     help="speed-mode policies: cap the target speed at this many m/s within 25 m of a turn (0 = off)")
     ap.add_argument("--hold", type=float, default=None,
                     help="speed-mode policies: cruise control's hold band in m/s (default: the checkpoint's)")
+    ap.add_argument("--stop-sign-wait", type=float, default=None,
+                    help="policies with the stop output: seconds standing at a stop sign before moving off "
+                         "(default control.STOP_SIGN_WAIT, 0 = off)")  # fmt: skip
     ap.add_argument("--scenario", choices=["standard", "rain", "flood"], default="standard",
                     help="rain: every episode rainy; flood: rain and a flooded street with manhole fountains on "
                          "every route")  # fmt: skip
@@ -93,7 +96,8 @@ def main(argv=None) -> None:
     options = {"standard": None, "rain": {"weather": "rain", "flood": False}, "flood": {"flood": True}}[a.scenario]
     from .policy import load_policy
 
-    drivers = {d: ("expert" if d == "expert" else load_policy(d, one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold)) for d in a.drivers}
+    kw = dict(one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold, stop_sign_wait=a.stop_sign_wait)
+    drivers = {d: ("expert" if d == "expert" else load_policy(d, **kw)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:
         cfg = SimConfig()
