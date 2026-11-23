@@ -355,8 +355,8 @@ class TransformerRunner:
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
                  one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0,
                  hold: float | None = None, stop_head: bool = False,
-                 stop_sign_wait: float | None = None) -> None:  # fmt: skip
-        from .control import HOLD, STOP_SIGN_WAIT, SpeedDriver, StopSign
+                 stop_sign_wait: float | None = None, road_rules: bool = True) -> None:  # fmt: skip
+        from .control import HOLD, STOP_SIGN_WAIT, FullStop, SpeedDriver, StopSign
 
         self.model = model.to(encoder.dev).eval()
         self.enc = encoder
@@ -368,7 +368,8 @@ class TransformerRunner:
         self.hold = HOLD if hold is None else hold  # m/s: cruise control's hold band (control.POLICY_HOLD)
         self.stop_head = stop_head  # slow or stopped, the yes/no stop output decides (control.STOP_DOMAIN)
         self.cruise = SpeedDriver(DT, self.hold)
-        self.stop_sign = StopSign(DT, STOP_SIGN_WAIT if stop_sign_wait is None else stop_sign_wait)
+        self.stop_sign = StopSign(DT, (STOP_SIGN_WAIT if stop_sign_wait is None else stop_sign_wait) * road_rules)
+        self.full_stop = FullStop() if road_rules else None  # with the stop output: full stops at signs, arrival
         self.reset()
 
     def reset(self) -> None:
@@ -377,6 +378,8 @@ class TransformerRunner:
         self.details: list = []
         self.cruise.reset()
         self.stop_sign.reset()
+        if self.full_stop is not None:
+            self.full_stop.reset()
         self.v_ref = 0.0
 
     def __call__(self, obs: dict) -> dict:
@@ -413,11 +416,13 @@ class TransformerRunner:
             if self.stop_head:
                 sign = float(self.model.last_ctl[0].softmax(-1)[N_CONTROL - 1])  # the reader: a stop sign ahead
                 stop = self.stop_sign(float(self.model.last_hold[0]) > 0.0, v, sign)
-            if self.stop_head and v < STOP_DOMAIN:
-                if stop:
+                if v < STOP_DOMAIN:
+                    if stop:
+                        self.v_ref = 0.0
+                    elif v < HOLD_SPEED:
+                        self.v_ref = max(self.v_ref, POLICY_GO)
+                if self.full_stop is not None and self.full_stop(v, obs["command"], sign):
                     self.v_ref = 0.0
-                elif v < HOLD_SPEED:
-                    self.v_ref = max(self.v_ref, POLICY_GO)
             if self.turn_cap:
                 self.v_ref = turn_capped(self.v_ref, obs["command"], self.turn_cap)
             throttle, brake, gear = self.cruise(self.v_ref, obs["state"])

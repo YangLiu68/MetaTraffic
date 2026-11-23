@@ -32,6 +32,9 @@ POLICY_HOLD = 0.5  # m/s: a wider hold band, for policies without the yes/no out
 STOP_SIGN_WAIT = 2.0  # s standing at a stop sign before a policy with the stop output moves off anyway
 STANDSTILL = 0.1  # m/s
 RELEASE_S = 5.0  # s
+STOP_LINE = 4.0  # m: at a stop sign, a stop counts below STOP_LINE_SPEED within this of the line (traffic.sim)
+STOP_LINE_SPEED = 0.3  # m/s
+ARRIVE = 4.0  # m: within this of the destination below 1 m/s the ego has arrived (EgoTracker)
 
 
 def held(v_ref, speed):
@@ -66,6 +69,39 @@ class StopSign:
         if self.wait > 0.0 and stop and p_sign > 0.5 and self.still >= self.wait - 1e-6:
             self.release = RELEASE_S
         return stop and self.release < 1e-6
+
+
+class FullStop:
+    """Two stops the route command makes certain: at a stop sign, stop within STOP_LINE m of the line
+    before going on; at the destination, stop. Call every step; True means brake to a stop now.
+
+    The command (``DrivingEnv._observe``) is a one-hot of follow / left / right / straight / U-turn /
+    arrive, then the metres to the junction (or the destination) / 100: a navigation system's
+    distance, 0 inside a junction. Whether the junction has a stop sign is the light reader's.
+    The autopilot slows to a stop at the line and only then gets its turn; the stop output, which
+    only sees how fast the car is going, let d18 roll through at 1-2 m/s (city 2 route 3, and the
+    traffic model then had to guess which turn it was making). Arriving, it rarely stopped (the
+    autopilot's arrivals are 0.6% of the recordings) and drove past the destination."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.done = False  # stopped at this junction's line
+        self.prev = math.inf
+
+    def __call__(self, speed: float, command, p_sign: float) -> bool:
+        dist = float(command[6]) * 100.0
+        if command[5] > 0.5:  # arrive
+            return dist < ARRIVE
+        if dist > self.prev + 2.0:  # a new street
+            self.done = False
+        self.prev = dist
+        if dist <= 0.05 or p_sign <= 0.5:  # in the junction, or no stop sign
+            return False
+        if dist < STOP_LINE and speed < STOP_LINE_SPEED:
+            self.done = True
+        return dist < STOP_LINE and not self.done
 
 
 class SpeedControl:

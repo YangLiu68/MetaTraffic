@@ -355,6 +355,27 @@ def test_stop_sign_means_stop_then_go():
     assert all(off(True, 0.0, 0.99) for _ in range(300))
 
 
+def test_full_stop_at_a_stop_sign_and_at_the_destination():
+    """Within 4 m of a stop sign's line the car must get below 0.3 m/s once (then the stop output
+    decides again); arriving, it stops; inside a junction or with no sign, nothing is imposed."""
+    from metatraffic3d.driving.control import FullStop
+
+    def cmd(dist, arrive=False):
+        c = np.zeros(7, np.float32)
+        c[5 if arrive else 2], c[6] = 1.0, dist / 100.0
+        return c
+
+    rule = FullStop()
+    assert not rule(5.0, cmd(20.0), 0.99) and not rule(2.0, cmd(6.0), 0.99)  # still approaching
+    assert rule(1.0, cmd(3.5), 0.99) and rule(0.5, cmd(3.0), 0.99)  # rolling up to the line: stop
+    assert not rule(0.2, cmd(2.9), 0.99)  # stopped at the line: done
+    assert not rule(1.0, cmd(1.0), 0.99) and not rule(2.0, cmd(0.0), 0.99)  # going on, into the junction
+    assert not rule(5.0, cmd(80.0), 0.99) and rule(1.0, cmd(3.0), 0.99)  # the next street's sign: again
+    rule.reset()
+    assert not rule(1.0, cmd(3.0), 0.02)  # no stop sign (a green light, a red one is the stop output's)
+    assert rule(3.0, cmd(3.0, arrive=True), 0.0) and not rule(3.0, cmd(30.0, arrive=True), 0.0)
+
+
 def test_route_pursuit_is_the_autopilots_steering_on_the_preview():
     """Pure pursuit on the 7 preview points reproduces ExpertDriver._steer on the full path (bends of
     10-40 m radius starting beside the car, both ways, from walking pace to 50 km/h); the correction
