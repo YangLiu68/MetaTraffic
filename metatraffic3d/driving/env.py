@@ -459,13 +459,15 @@ class DrivingEnv:
     def route_preview(self, st=None) -> np.ndarray:
         """The planned path ahead in the car's frame: (forward, left) / ROUTE_SCALE of the points
         ``ROUTE_AHEAD`` metres along it from the point nearest the front bumper, flattened (zeros when
-        the car is on no lane). Past the end of the known path it continues straight."""
+        the car is on no lane). Past the end of the known path it continues straight. It moves over
+        to the lane the planned turn needs (``EgoTracker.guided_path``; recordings before commit
+        "Route preview with lane guidance" stay in the current lane)."""
         out = np.zeros(2 * len(ROUTE_AHEAD), np.float32)
         v = self.tracker.veh
         if v is None or v.removed or v.state != "drive":
             return out
         st = st if st is not None else self.car.state(self.dt)
-        pl = Polyline(self.tracker.path_ahead(60.0))
+        pl = Polyline(self.tracker.guided_path(60.0))
         c, s_ = math.cos(st.yaw), math.sin(st.yaw)
         half = self.tracker.length / 2
         s0, _ = pl.project((st.x + c * half, st.y + s_ * half))

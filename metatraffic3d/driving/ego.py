@@ -284,3 +284,27 @@ class EgoTracker:
             pts.append(net.lanes[c.to_lane].path.sub(0, length))
         del sim
         return np.vstack(pts)
+
+    def guided_path(self, length: float = 60.0) -> np.ndarray:
+        """``path_ahead`` with a navigation system's lane guidance: when the planned next street
+        cannot be reached from the current lane, the path moves over one lane toward the nearest
+        lane that reaches it (as the autopilot does, ``ExpertDriver._target_path``) and goes on
+        through the planned turn. Only the route decides; water, closures and gaps in traffic do not
+        (those are for the cameras)."""
+        v, net = self.veh, self.net
+        if v.on == LANE and v.conn is None and v.next_de is not None:
+            lane = net.lanes[v.elem]
+            if v.next_de not in lane.out_conns:
+                de = net.dedges[lane.dedge]
+                ok = [li for li in de.drive if v.next_de in net.lanes[li].out_conns]
+                if ok:
+                    best = net.lanes[min(ok, key=lambda li: abs(net.lanes[li].index - lane.index))]
+                    nxt = net.lanes[de.drive[lane.index + (1 if best.index > lane.index else -1)]]
+                    s_new = v.s * nxt.length / max(lane.length, 1e-3)
+                    pts = [nxt.path.sub(max(s_new - 5.0, 0.0), nxt.length)]
+                    cids = nxt.out_conns.get(v.next_de)
+                    if cids:
+                        c = net.connectors[cids[0]]
+                        pts += [c.path.pts, net.lanes[c.to_lane].path.sub(0, length)]
+                    return np.vstack(pts)
+        return self.path_ahead(length)

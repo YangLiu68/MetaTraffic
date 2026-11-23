@@ -90,3 +90,34 @@ def test_the_autopilots_target_speed_drives_through_cruise_control(small_world, 
         assert "collision" not in [e["kind"] for e in info["privileged"]["infractions"]]
         progress[cruise] = start - env._prev_remaining
     assert progress[True] > 0.9 * progress[False] > 20.0
+
+
+def test_route_preview_moves_over_to_the_lane_the_turn_needs(small_world):
+    """Lane guidance: in a lane that cannot make the planned turn, the guided path moves one lane
+    over and goes on through that turn; in a lane that can, it is the plain path ahead."""
+    from types import SimpleNamespace
+
+    from metatraffic3d.driving.ego import EgoTracker
+    from metatraffic3d.traffic.sim import LANE
+
+    net = small_world.net
+    cases = 0
+    for de in (net.dedges.values() if isinstance(net.dedges, dict) else net.dedges):
+        lanes = [net.lanes[li] for li in de.drive]
+        for lane in lanes:
+            for nxt_de in {d for other in lanes for d in other.out_conns} - set(lane.out_conns):
+                v = SimpleNamespace(on=LANE, conn=None, next_de=nxt_de, elem=lane.id, s=0.3 * lane.length)
+                me = SimpleNamespace(veh=v, net=net, path_ahead=lambda length: None)
+                path = EgoTracker.guided_path(me, 60.0)
+                one_over = net.lanes[de.drive[lane.index + (1 if any(
+                    nxt_de in o.out_conns and o.index > lane.index for o in lanes) else -1)]]
+                assert np.hypot(*(path[0] - one_over.path.point_at(0.3 * one_over.length - 5.0))) < 1.0
+                assert np.hypot(*(path[0] - lane.path.point_at(0.3 * lane.length - 5.0))) > 2.0
+                if nxt_de in one_over.out_conns:  # and it goes on along the turn onto the planned street
+                    end = net.lanes[net.connectors[one_over.out_conns[nxt_de][0]].to_lane]
+                    assert end.dedge == nxt_de and np.hypot(*(path[-1] - end.path.point_at(min(60.0, end.length)))) < 1.0
+                cases += 1
+            for nxt_de in lane.out_conns:
+                v = SimpleNamespace(on=LANE, conn=None, next_de=nxt_de, elem=lane.id, s=0.3 * lane.length)
+                assert EgoTracker.guided_path(SimpleNamespace(veh=v, net=net, path_ahead=lambda length: "plain")) == "plain"
+    assert cases > 0
