@@ -113,17 +113,22 @@ def keyframe_weights(state, control, gear):
     return w_ctl, w_gear
 
 
-def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_logits=None, steer_mask=None):
+def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_logits=None, steer_mask=None,
+            w_steer=None):
     """Imitation loss. With ``pedal_logits`` the throttle and brake use binary cross-entropy on
     the logits: an L1 loss on sigmoid outputs drives a mostly-zero target (the brake) deep into
     the flat end of the sigmoid, where its gradient vanishes and the output can never recover.
-    ``steer_mask`` (0/1 per sample): where the steering counts (the steering metric too)."""
+    ``steer_mask`` (0/1 per sample): where the steering counts (the steering metric too).
+    ``w_steer`` (per sample): extra weight of the steering term only (not of its metric)."""
     torch, nn = _torch()
     l_steer = (mean[:, 0] - control[:, 0]).abs()
     n_steer = l_steer.numel()
     if steer_mask is not None:
         l_steer = l_steer * steer_mask
         n_steer = float(steer_mask.sum().clamp(min=1.0))
+    steer_metric = float(l_steer.sum()) / n_steer
+    if w_steer is not None:
+        l_steer = l_steer * w_steer
     l_pedal = (mean[:, 1:] - control[:, 1:]).abs().sum(1)
     if pedal_logits is not None:
         l_fit = nn.functional.binary_cross_entropy_with_logits(pedal_logits, control[:, 1:], reduction="none").sum(1)
@@ -137,7 +142,7 @@ def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_log
         l_gear = l_gear * w_gear
     loss = (weight * (2.0 * l_steer + l_fit) + 0.2 * l_gear).mean()
     acc = (gear_logits.argmax(1) == gear).float().mean()
-    return loss, {"steer_l1": float(l_steer.sum()) / n_steer, "pedal_l1": float(l_pedal.mean()), "gear_acc": float(acc)}
+    return loss, {"steer_l1": steer_metric, "pedal_l1": float(l_pedal.mean()), "gear_acc": float(acc)}
 
 
 def pick_one_pedal(control: np.ndarray) -> np.ndarray:

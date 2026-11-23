@@ -25,6 +25,12 @@
    zeros there. ``--route-weight`` draws the recordings with a preview more often. ``--route-steer``
    steers by the autopilot's pure pursuit on that preview plus a learned correction
    (``transformer.make_driveformer``); the steering loss then counts only where there is a preview.
+   That correction is rare (lane changes around fountains, closures and deep water: a few per cent
+   of the steps) and an L1 loss settles on the typical value, zero, so it never learned to steer
+   round anything. ``--focus`` names recordings whose preview has the lane guidance
+   (``EgoTracker.guided_path``, since round 18: there the autopilot leaves the preview only for what
+   it sees ahead, not for the turn); their steps where the autopilot departs from pure pursuit on
+   the preview by more than ``FOCUS_RESID`` count ``--focus-weight`` times in the steering loss.
    Below ``control.STOP_DOMAIN`` m/s a yes/no output learns whether the autopilot stops
    (``--stop-weight``): waiting at a stop line its target speed sits just inside cruise control's
    hold band, and a regressed target spills over it and creeps across the line.
@@ -48,6 +54,8 @@ from .control import HOLD, HOLD_SPEED, STOP_DOMAIN
 from .env import CMD_DIM, N_CMD
 from .jpeg import decode
 from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, target_output
+
+FOCUS_RESID = 0.05  # steering (of full lock) the autopilot departs from pure pursuit by on a --focus step
 
 
 def peak_memory_gb() -> float:
@@ -97,7 +105,7 @@ def cache_features(path: str, enc, cache_dir: str, batch: int = 64) -> np.ndarra
 
 
 class Demos:
-    def __init__(self, files: list[str], enc, cache_dir: str, detail: bool = False) -> None:
+    def __init__(self, files: list[str], enc, cache_dir: str, detail: bool = False, focus=frozenset()) -> None:
         self.eps = []
         self.detail = detail
         for f in files:
@@ -111,6 +119,7 @@ class Demos:
                              "command": cmd, "control": z["control"].astype(np.float32),
                              "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip
             self.eps[-1]["route"] = z["command"].shape[1] > N_CMD
+            self.eps[-1]["focus"] = f in focus
             if detail and "colour" in z.files:  # lamp colours (recordings older than them: zeros)
                 self.eps[-1]["det"] = z["colour"]
         self.items = np.array([(e, t) for e, ep in enumerate(self.eps) for t in range(len(ep["state"]))])
@@ -130,7 +139,7 @@ class Demos:
             ep["feat"] = out
 
     def batch(self, items: np.ndarray, arch: str) -> dict:
-        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "jct", "chunk", "mask", "det")}
+        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "jct", "chunk", "mask", "det", "focus")}
         for e, t in items:
             ep = self.eps[e]
             T = len(ep["state"])
@@ -151,6 +160,7 @@ class Demos:
             out["gear"].append(ep["gear"][t])
             out["speed"].append(ep["speed"][t])
             out["jct"].append(ep["jct"][t])
+            out["focus"].append(np.float32(ep["focus"]))
             fut = np.arange(t + 1, t + 1 + HORIZON)
             out["chunk"].append(ep["control"][np.minimum(fut, T - 1)])
             out["mask"].append((fut < T).astype(np.float32))
@@ -189,6 +199,10 @@ def main(argv=None) -> None:
                          "kept on when --init was trained so); steering is learned on recordings with the preview")
     ap.add_argument("--route-weight", type=float, default=1.0,
                     help="draw steps of recordings that have the route preview this many times as often")
+    ap.add_argument("--focus", nargs="*", default=[],
+                    help="with --route-steer: data directories (also in --data) whose route preview has the lane "
+                         "guidance; where the autopilot departs from pure pursuit there, the steering counts more")
+    ap.add_argument("--focus-weight", type=float, default=5.0, help="weight of those steps in the steering loss")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -206,6 +220,7 @@ def main(argv=None) -> None:
     os.makedirs(a.cache, exist_ok=True)
     dev = device() if a.device == "auto" else torch.device(a.device)
     files = sorted(f for d in a.data for f in glob.glob(os.path.join(d, "*.npz")))
+    focus = frozenset(f for d in a.focus for f in glob.glob(os.path.join(d, "*.npz"))) & frozenset(files)
     # the backbone is only needed for episodes whose features are not cached yet
     enc = None if all(cache_fresh(f, a.cache) for f in files) else SpatialEncoder(device())
     rng = np.random.default_rng(0)
@@ -223,7 +238,7 @@ def main(argv=None) -> None:
         val_files = [files[i] for i in sorted(order[:n_val])]
     tr_files = [f for f in files if f not in val_files]
     t0 = time.time()
-    tr, va = Demos(tr_files, enc, a.cache, a.detail), Demos(val_files, enc, a.cache, a.detail)
+    tr, va = Demos(tr_files, enc, a.cache, a.detail, focus), Demos(val_files, enc, a.cache, a.detail, focus)
     if enc is not None:
         del enc
         if torch.backends.mps.is_available():
@@ -289,12 +304,19 @@ def main(argv=None) -> None:
             mean, gl, _ = model(img, tt["states"], tt["cmd"])
         has_route = (tt["cmd"][:, N_CMD:].abs().sum(1) > 0).float()
         steer_mask = has_route if a.arch == "transformer" and model.route_steer else None
+        w_steer, off = None, None
+        if steer_mask is not None:  # where the autopilot leaves the lane-guided preview (see --focus)
+            off = tt["focus"] * has_route * ((tt["ctl"][:, 0] - model.last_pursuit).abs() > FOCUS_RESID).float()
+            w_steer = 1.0 + (a.focus_weight - 1.0) * off
         loss, m = bc_loss(mean, gl, tt["ctl"], tt["gear"], w_ctl, w_gear, pedal_logits=model.last_pedal_logits,
-                          steer_mask=steer_mask)
+                          steer_mask=steer_mask, w_steer=w_steer)
         if not train and steer_mask is not None:  # pure pursuit alone vs with the learned correction
             m["n_route"] = float(has_route.sum())
             m["err_pursuit"] = float(((model.last_pursuit - tt["ctl"][:, 0]).abs() * has_route).sum())
             m["err_route_steer"] = float(((mean[:, 0] - tt["ctl"][:, 0]).abs() * has_route).sum())
+            m["n_focus"] = float(off.sum())  # ... and where the autopilot leaves the guided preview
+            m["err_focus_pursuit"] = float(((model.last_pursuit - tt["ctl"][:, 0]).abs() * off).sum())
+            m["err_focus"] = float(((mean[:, 0] - tt["ctl"][:, 0]).abs() * off).sum())
         if not train:  # counts for the rare decisions (turned into rates per epoch)
             shift = tt["gear"] != now[:, 2:9].argmax(1)
             moving_brake = (tt["ctl"][:, 2] > 0.1) & (now[:, 0] * 15.0 > 1.0)
@@ -376,7 +398,8 @@ def main(argv=None) -> None:
                 nb += 1
         counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed",
                                               "n_jct", "hit_jct", "n_red", "hit_red", "n_hold", "hit_hold",
-                                              "n_go", "hit_go", "n_route", "err_pursuit", "err_route_steer")}  # fmt: skip
+                                              "n_go", "hit_go", "n_route", "err_pursuit", "err_route_steer",
+                                              "n_focus", "err_focus_pursuit", "err_focus")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
@@ -387,6 +410,8 @@ def main(argv=None) -> None:
                "hold_recall": counts["hit_hold"] / max(counts["n_hold"], 1.0), "n_hold": int(counts["n_hold"]),
                "pursuit_l1": counts["err_pursuit"] / max(counts["n_route"], 1.0),
                "route_steer_l1": counts["err_route_steer"] / max(counts["n_route"], 1.0), "n_route": int(counts["n_route"]),
+               "focus_pursuit_l1": counts["err_focus_pursuit"] / max(counts["n_focus"], 1.0),
+               "focus_steer_l1": counts["err_focus"] / max(counts["n_focus"], 1.0), "n_focus": int(counts["n_focus"]),
                "go_recall": counts["hit_go"] / max(counts["n_go"], 1.0), "n_go": int(counts["n_go"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":

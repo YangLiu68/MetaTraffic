@@ -91,6 +91,19 @@ def test_pedal_loss_recovers_from_a_saturated_brake():
     assert float(logits.grad[0, 1]) < -0.5  # cross-entropy on the logit: full-strength push to brake
 
 
+def test_focus_weight_counts_in_the_steering_loss_but_not_in_its_metric():
+    from metatraffic3d.driving.policy import bc_loss
+
+    mean = torch.tensor([[0.0, 0.5, 0.0], [0.0, 0.5, 0.0]])
+    target = torch.tensor([[0.2, 0.5, 0.0], [0.0, 0.5, 0.0]])  # the first one leaves the preview
+    gear_logits, gear = torch.zeros(2, 7), torch.tensor([3, 3])
+    plain, m0 = bc_loss(mean, gear_logits, target, gear)
+    focus, m1 = bc_loss(mean, gear_logits, target, gear, w_steer=torch.tensor([5.0, 1.0]))
+    assert m1["steer_l1"] == pytest.approx(m0["steer_l1"])
+    # only the steering term of the off-preview step grows: 2 * 0.2 * (turn weight 4) * 4 more, over 2 steps
+    assert float(focus - plain) == pytest.approx(2 * 0.2 * 4 * 4 / 2, rel=1e-4)
+
+
 def test_one_pedal_rule_turns_half_pressed_pedals_into_a_decision():
     from metatraffic3d.driving.policy import pick_one_pedal
 
