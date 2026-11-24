@@ -564,21 +564,28 @@ Evaluation always uses two cities that no training episode came from.
 | Autopilot (privileged: lanes, traffic, fountain positions) | 83% | 82% | 79% |
 | DriveFormer, learned steering and target speed, light reader | 30% | 24% | 27% |
 | + the route preview as an input | 32% | 26% | 37% |
-| + route steering (pure pursuit + correction) | **59%** | **51%** | **58%** |
+| + route steering (pure pursuit + correction) | 59% | 51% | 58% |
+| + full stops at stop signs and the destination | **60%** | **80%** | **74%** |
 
-The last row never leaves the road (0 per km in all three scenarios, against 1.8 per km in the
-flood for the row above) and has no collision in the rain. Per km it still hits 1.1 fountains in
-the flood, runs 0.5-0.6 red lights and rolls through 1.3-2.6 stop signs. On the standard routes it
-drives as far and as fast as the autopilot (0.64 km at 16 km/h) but completes less of the route.
-The same weights scored 22% and 25% (flood, standard) before the preview showed the lane
-change a turn needs and before a junction entry without right of way kept its planned turn (it
-was matched to the best-fitting turn path, the wrong one 31% of the time, and the route then
-followed the wrong turn).
+Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
+the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
+showed the lane change a turn needs and before a junction entry without right of way kept its
+planned turn (it was matched to the best-fitting turn path, the wrong one 31% of the time, and the
+route then followed the wrong turn). The full-stop rule (same weights again) cuts the stop signs
+rolled through from 1.3-2.6 to 0.2 per km, and the standard routes no longer end waiting at one.
+Per km the last row still hits 1.1 fountains in the flood, runs 0.4-0.5 red lights and collides
+0.4 times in the flood, 0.2 times on the standard routes and never in the rain.
 
-**Next.** The learned correction is still close to zero (0.0278 vs 0.0277 for pure pursuit alone):
+These numbers were measured before the car had anti-lock brakes. Most flood collisions were the
+agent braking hard on a wet road: the wheels locked, the car slid sideways and hit a parked car.
+With anti-lock brakes the next checkpoint (59% in the flood before) completes 60% of the flood
+routes without a collision.
+
+**Next.** The learned correction was close to zero (0.0278 vs 0.0277 for pure pursuit alone):
 the autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure
 or deep water, and an L1 loss settles on the typical value, zero. `train_bc --focus` weighs those
-steps more in recordings whose preview has the lane guidance. PPO fine-tuning
+steps 5x in recordings whose preview has the lane guidance; on them the correction now beats pure
+pursuit (0.19 vs 0.26), but the route completion has not moved yet. PPO fine-tuning
 (`driving/rl.py`) has so far made earlier checkpoints worse.
 
 ```bash
