@@ -216,6 +216,9 @@ def main(argv=None) -> None:
                     help="with --route-steer: a keep / one lane left / one lane right decision steers pure pursuit on "
                          "the preview moved over a lane (kept on when --init was trained so)")
     ap.add_argument("--lane-weight", type=float, default=1.0, help="weight of the lane decision's cross-entropy")
+    ap.add_argument("--lane-lr", type=float, default=10.0,
+                    help="learning-rate multiple of the lane decision's head (it starts from zeros: at the trunk's "
+                         "fine-tuning rate it stayed near its start, saying 'keep' with 80-90%% everywhere)")
     ap.add_argument("--lane-draw", type=float, default=1.0,
                     help="draw steps of recordings with the lane decision label this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
@@ -290,13 +293,16 @@ def main(argv=None) -> None:
         else:
             model.load_state_dict(init["model"])
     n_params = sum(p.numel() for p in model.parameters())
-    # the light reader (models with detail) is a small classifier that starts from scratch: a higher rate
+    # the light reader (models with detail) and the lane decision's head are small classifiers that start
+    # from scratch: higher rates
     light = [p for n, p in model.named_parameters() if n.startswith("light.")]
-    rest = [p for n, p in model.named_parameters() if not n.startswith("light.")]
+    lane = [p for n, p in model.named_parameters() if n.startswith("lane_head.")]
+    rest = [p for n, p in model.named_parameters() if not n.startswith(("light.", "lane_head."))]
     groups, max_lr = [{"params": rest}], [a.lr]
-    if light:
-        groups.append({"params": light, "lr": a.lr * a.light_lr})
-        max_lr.append(a.lr * a.light_lr)
+    for part, mult in ((light, a.light_lr), (lane, a.lane_lr)):
+        if part:
+            groups.append({"params": part, "lr": a.lr * mult})
+            max_lr.append(a.lr * mult)
     opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=1e-2 if a.arch == "transformer" else 1e-4)
     steps_per_epoch = len(tr.items) // a.batch
     if a.max_steps_per_epoch:
@@ -350,6 +356,7 @@ def main(argv=None) -> None:
                 if not train:  # the decision it would drive by (lane_decision) against the recorded one
                     said = lane_decision(model.last_lane, tt["cmd"][:, N_CMD - 1] * 100.0)
                     m["n_lane"] = float(known.sum())
+                    m["err_lane"] = float((ce * known.float()).sum())
                     m["n_move"] = float((known & (tt["lane"] > 0)).sum())
                     m["hit_move"] = float((known & (tt["lane"] > 0) & (said == tt["lane"])).sum())
                     m["said_move"] = float((known & (said > 0)).sum())
@@ -432,7 +439,7 @@ def main(argv=None) -> None:
                                               "n_jct", "hit_jct", "n_red", "hit_red", "n_hold", "hit_hold",
                                               "n_go", "hit_go", "n_route", "err_pursuit", "err_route_steer",
                                               "n_focus", "err_focus_pursuit", "err_focus",
-                                              "n_lane", "n_move", "hit_move", "said_move", "false_move")}  # fmt: skip
+                                              "n_lane", "err_lane", "n_move", "hit_move", "said_move", "false_move")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
@@ -448,7 +455,7 @@ def main(argv=None) -> None:
                "go_recall": counts["hit_go"] / max(counts["n_go"], 1.0), "n_go": int(counts["n_go"]),
                "move_recall": counts["hit_move"] / max(counts["n_move"], 1.0), "n_move": int(counts["n_move"]),
                "move_precision": 1.0 - counts["false_move"] / max(counts["said_move"], 1.0),
-               "n_lane": int(counts["n_lane"]),
+               "n_lane": int(counts["n_lane"]), "lane_ce": counts["err_lane"] / max(counts["n_lane"], 1.0),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
             torch.mps.empty_cache()
