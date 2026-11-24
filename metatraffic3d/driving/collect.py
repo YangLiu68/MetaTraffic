@@ -42,7 +42,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
     if policy is not None and hasattr(policy, "reset"):
         policy.reset()
     frames, states, commands, controls, gears, speeds, meta, by_policy = [], [], [], [], [], [], [], []
-    ctl_ahead, colours = [], []
+    ctl_ahead, colours, routes = [], [], []
     reason = None
     expert_turn = policy is None or rng.random() < beta
     for _ in range(max_steps):
@@ -63,6 +63,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         controls.append(label["control"])
         gears.append(label["gear"])
         speeds.append(label["speed"])
+        routes.append(label["route"])
         ctl_ahead.append(env.control_ahead())
         obs, r, term, trunc, info = env.step(act)
         meta.append((r, env.car.state().speed))
@@ -76,6 +77,7 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         "state": np.array(states, np.float32), "command": np.array(commands, np.float32),
         "control": np.array(controls, np.float32), "gear": np.array(gears, np.int64),
         "speed": np.array(speeds, np.float32),
+        "exp_route": np.array(routes, np.float32),  # the path the autopilot steers by (env.expert_action)
         "colour": np.array(colours, np.uint8),
         "ctl": np.array([c[0] for c in ctl_ahead], np.int8), "ctl_dist": np.array([c[1] for c in ctl_ahead], np.float32),
         "reward": np.array([m[0] for m in meta], np.float32), "reason": str(reason),

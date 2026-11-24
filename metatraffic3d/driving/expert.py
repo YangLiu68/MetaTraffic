@@ -49,6 +49,7 @@ class ExpertDriver:
         self.gear = "1"
         self.lc_lane: int | None = None
         self.lc_blocked: tuple[int, float] | None = None  # (lane, s) it needs but has no gap in
+        self.last_path: np.ndarray | None = None  # the path it steered by last (a label: env.expert_action "route")
 
     # ---------------------------------------------------------------- lateral
     def _lane_cost(self, v, lane, li: int) -> float:
@@ -151,6 +152,7 @@ class ExpertDriver:
     # ---------------------------------------------------------------- action
     def act(self, st: EgoState, dt: float = 0.1) -> tuple[float, float, float, int]:
         path = self._target_path()
+        self.last_path = path
         # a lane change spreads over 15-20 m whatever the speed: at the short look-ahead of a
         # slow car it would start from a standstill at nearly full lock and counter-steer at
         # once, which the autopilot survives but an agent imitating it overshoots (it copies

@@ -430,3 +430,71 @@ def test_route_pursuit_is_the_autopilots_steering_on_the_preview():
     with torch.no_grad():
         mean = m(torch.randn(b, t, 2, 15, 16), torch.zeros(b, t), states, cmd)[0]
     assert torch.allclose(mean[:, 0], m.last_pursuit, atol=1e-3)  # a zero correction steers by pure pursuit
+
+
+def test_lane_decision_moves_pure_pursuit_over_a_lane():
+    """The recorded decision (the autopilot's path a lane to the side of the preview, away from
+    junctions), pure pursuit on the preview moved over with the lane-change look-ahead (the
+    autopilot's steering toward the next lane), and the model's own decision: only when sure, held
+    with less once moving; a warm start keeps its lane."""
+    from types import SimpleNamespace
+
+    from metatraffic3d.driving.env import EGO_LENGTH, N_CMD, ROUTE_AHEAD, ROUTE_SCALE
+    from metatraffic3d.driving.expert import CHANGE_LOOK, ExpertDriver
+    from metatraffic3d.driving.transformer import (
+        LANE_W,
+        lane_decision,
+        lane_label,
+        load_weights,
+        route_pursuit,
+        shift_route,
+    )
+
+    def preview(y):  # a straight path y m to the left, as env.route_preview gives it
+        return np.concatenate([(EGO_LENGTH / 2 + d, y) for d in ROUTE_AHEAD]) / ROUTE_SCALE
+
+    cmd = np.zeros((6, N_CMD + 14), np.float32)
+    cmd[:, N_CMD - 1] = 0.5  # 50 m to the junction
+    cmd[:, N_CMD:] = preview(0.0)
+    cmd[4, N_CMD - 1] = 0.1  # 10 m: lanes end in turns there
+    exp = np.stack([preview(y) for y in (3.5, -3.4, 0.6, 3.5, 3.5, 0.0)]).astype(np.float32)
+    exp[5] = 0.0  # no path recorded
+    assert list(lane_label(cmd, exp)) == [1, 2, 0, 1, -1, -1]
+
+    route = torch.tensor(preview(0.0)[None], dtype=torch.float32)
+    for k, side in ((1, 1.0), (2, -1.0)):
+        moved, look = shift_route(route, torch.tensor([k]))
+        assert float(look[0]) == CHANGE_LOOK
+        path = np.array([(x, side * LANE_W) for x in np.linspace(-5.0, 60.0, 80)])
+        for v in (3.0, 8.0):
+            want = ExpertDriver._steer(None, SimpleNamespace(x=0.0, y=0.0, yaw=0.0, speed=v), path, CHANGE_LOOK)
+            got = float(route_pursuit(moved, torch.tensor([v]), look)[0])
+            assert got == pytest.approx(want, abs=0.03) and side * got > 0.1
+    kept, look = shift_route(route, torch.tensor([0]))
+    assert torch.equal(kept, route) and float(look[0]) == 0.0
+    assert float(shift_route(torch.zeros(1, 14), torch.tensor([1]))[0].abs().sum()) == 0.0  # no preview: nothing
+
+    sure, unsure = torch.tensor([[0.0, 3.0, 0.0]]), torch.tensor([[0.3, 0.6, 0.0]])  # p(left) 0.91, 0.45
+    far, near = torch.tensor([50.0]), torch.tensor([10.0])
+    assert int(lane_decision(sure, far)[0]) == 1 and int(lane_decision(sure, near)[0]) == 0
+    assert int(lane_decision(unsure, far)[0]) == 0 and int(lane_decision(unsure, far, torch.tensor([1]))[0]) == 1
+
+    torch.manual_seed(0)
+    old = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True).eval()
+    m = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True, lane_shift=True).eval()
+    load_weights(m, old.state_dict())  # a checkpoint from before the decision
+    b, t = 1, 4
+    c = torch.tensor(cmd[:1])
+    states = torch.zeros(b, t, 12)
+    states[..., 0] = 6.0 / 15.0
+    x = (torch.randn(b, t, 2, 15, 16), torch.zeros(b, t), states, c)
+    with torch.no_grad():
+        assert torch.allclose(m(*x)[0], old(*x)[0], atol=1e-5) and int(m.last_lane_k[0]) == 0
+        torch.nn.init.zeros_(m.act_head.weight)
+        torch.nn.init.zeros_(m.act_head.bias)
+        m(*x, lane=torch.tensor([1]))
+        moved, look = shift_route(route, torch.tensor([1]))
+        assert float(m.last_pursuit[0]) == pytest.approx(float(route_pursuit(moved, torch.tensor([6.0]), look)[0]), abs=1e-5)
+        m.lane_head.bias.copy_(torch.tensor([0.0, 0.0, 4.0]))  # sure: one lane right
+        steer = m(*x)[0][0, 0]
+        assert int(m.last_lane_k[0]) == 2 and float(steer) < -0.1

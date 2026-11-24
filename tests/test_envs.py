@@ -39,7 +39,7 @@ def test_driving_env_expert_drives(small_world, tmp_path):
     from metatraffic3d.driving.env import CMD_DIM, COMMANDS, N_CMD, ROUTE_AHEAD, ROUTE_SCALE
 
     assert obs["command"].shape == (CMD_DIM,)
-    turns, firsts = [], []
+    turns, firsts, commands, routes = [], [], [], []
     for _ in range(300):
         code, dist = env.control_ahead()  # what the next junction asks for: a perception label
         assert 0 <= code < 5 and 0.0 <= dist <= 40.0
@@ -51,12 +51,20 @@ def test_driving_env_expert_drives(small_world, tmp_path):
         cmd = COMMANDS[int(obs["command"][: len(COMMANDS)].argmax())]
         if cmd in ("left", "right") and obs["command"][N_CMD - 1] * 100 < 8.0:
             turns.append((cmd, pts[-1, 1]))
-        obs, r, term, trunc, info = env.step(env.expert_action())
+        label = env.expert_action()
+        assert label["route"].shape == (2 * len(ROUTE_AHEAD),)  # the path it steers by, as the preview
+        commands.append(obs["command"])
+        routes.append(label["route"])
+        obs, r, term, trunc, info = env.step(label)
         if term or trunc:
             break
     kinds = [e["kind"] for e in info["privileged"]["infractions"]]
     assert "collision" not in kinds
     assert env._prev_remaining < start  # it made progress along the route
+    from metatraffic3d.driving.transformer import lane_label
+
+    lane = lane_label(np.array(commands), np.array(routes))  # no water, no fountains: it keeps the preview's lane
+    assert (lane >= 0).sum() > 50 and (lane > 0).sum() <= 0.1 * (lane >= 0).sum()
     assert all((y > 3.0) if cmd == "left" else (y < -3.0) for cmd, y in turns)  # the preview bends with the turn
     ahead, side = np.median(firsts, axis=0)
     assert 3.5 < ahead < 5.5 and abs(side) < 0.5

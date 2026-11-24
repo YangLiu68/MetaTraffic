@@ -31,6 +31,10 @@
    (``EgoTracker.guided_path``, since round 18: there the autopilot leaves the preview only for what
    it sees ahead, not for the turn); their steps where the autopilot departs from pure pursuit on
    the preview by more than ``FOCUS_RESID`` count ``--focus-weight`` times in the steering loss.
+   ``--lane-shift`` turns that correction's rare part into a decision: keep the preview's lane or
+   drive one lane to its left or right, learned from the path the autopilot steered by (recordings
+   with ``exp_route``, see ``transformer.lane_label``); the steering then follows pure pursuit on
+   the preview moved over by the recorded decision (``--lane-draw``: draw those recordings more).
    Below ``control.STOP_DOMAIN`` m/s a yes/no output learns whether the autopilot stops
    (``--stop-weight``): waiting at a stop line its target speed sits just inside cruise control's
    hold band, and a regressed target spills over it and creeps across the line.
@@ -53,7 +57,7 @@ import numpy as np
 from .control import HOLD, HOLD_SPEED, STOP_DOMAIN
 from .env import CMD_DIM, N_CMD
 from .jpeg import decode
-from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, target_output
+from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, lane_label, target_output
 
 FOCUS_RESID = 0.05  # steering (of full lock) the autopilot departs from pure pursuit by on a --focus step
 
@@ -119,6 +123,10 @@ class Demos:
                              "command": cmd, "control": z["control"].astype(np.float32),
                              "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip
             self.eps[-1]["route"] = z["command"].shape[1] > N_CMD
+            # the lane decision the autopilot drove by (-1: not recorded; recordings before the path label)
+            rec = "exp_route" in z.files and self.eps[-1]["route"]
+            self.eps[-1]["lane"] = lane_label(cmd, z["exp_route"]) if rec else np.full(n, -1, np.int64)
+            self.eps[-1]["lane_rec"] = rec
             self.eps[-1]["focus"] = f in focus
             if detail and "colour" in z.files:  # lamp colours (recordings older than them: zeros)
                 self.eps[-1]["det"] = z["colour"]
@@ -139,7 +147,7 @@ class Demos:
             ep["feat"] = out
 
     def batch(self, items: np.ndarray, arch: str) -> dict:
-        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "jct", "chunk", "mask", "det", "focus")}
+        out: dict[str, list] = {k: [] for k in ("img", "ages", "states", "cmd", "ctl", "gear", "speed", "jct", "chunk", "mask", "det", "focus", "lane")}
         for e, t in items:
             ep = self.eps[e]
             T = len(ep["state"])
@@ -161,6 +169,7 @@ class Demos:
             out["speed"].append(ep["speed"][t])
             out["jct"].append(ep["jct"][t])
             out["focus"].append(np.float32(ep["focus"]))
+            out["lane"].append(ep["lane"][t])
             fut = np.arange(t + 1, t + 1 + HORIZON)
             out["chunk"].append(ep["control"][np.minimum(fut, T - 1)])
             out["mask"].append((fut < T).astype(np.float32))
@@ -203,6 +212,12 @@ def main(argv=None) -> None:
                     help="with --route-steer: data directories (also in --data) whose route preview has the lane "
                          "guidance; where the autopilot departs from pure pursuit there, the steering counts more")
     ap.add_argument("--focus-weight", type=float, default=5.0, help="weight of those steps in the steering loss")
+    ap.add_argument("--lane-shift", action="store_true",
+                    help="with --route-steer: a keep / one lane left / one lane right decision steers pure pursuit on "
+                         "the preview moved over a lane (kept on when --init was trained so)")
+    ap.add_argument("--lane-weight", type=float, default=1.0, help="weight of the lane decision's cross-entropy")
+    ap.add_argument("--lane-draw", type=float, default=1.0,
+                    help="draw steps of recordings with the lane decision label this many times as often")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--pca", type=int, default=64, help="compress backbone features to this many dims")
     ap.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -214,7 +229,7 @@ def main(argv=None) -> None:
     import torch
 
     from .policy import bc_loss, device, keyframe_weights, make_head
-    from .transformer import PCA, SpatialEncoder, chunk_loss, load_weights, make_driveformer
+    from .transformer import PCA, SpatialEncoder, chunk_loss, lane_decision, load_weights, make_driveformer
 
     os.makedirs(a.out, exist_ok=True)
     os.makedirs(a.cache, exist_ok=True)
@@ -258,9 +273,10 @@ def main(argv=None) -> None:
     a.blind_wheel = a.blind_wheel or bool(init is not None and init.get("blind_wheel"))
     a.route_steer = a.route_steer or bool(init is not None and init.get("route_steer"))
     route_dim = CMD_DIM - N_CMD if a.route or a.route_steer or (init is not None and init.get("route")) else 0
+    a.lane_shift = (a.lane_shift or bool(init is not None and init.get("lane_shift"))) and a.route_steer
     stop_head = a.arch == "transformer" and tr.has_speed and a.stop_weight > 0  # drives with it (policy.py)
     model = (make_driveformer(n_cams, feat_dim=a.pca, detail_dim=DETAIL if a.detail else 0, blind_wheel=a.blind_wheel,
-                              route_dim=route_dim, route_steer=a.route_steer)
+                              route_dim=route_dim, route_steer=a.route_steer, lane_shift=a.lane_shift)
              if a.arch == "transformer"
              else make_head(n_cams, feat_dim=a.pca)).to(dev)  # fmt: skip
     if init is not None:
@@ -299,7 +315,9 @@ def main(argv=None) -> None:
                 # repeat the current one, so the policy cannot simply continue its own past speed / gear
                 hide = torch.rand(states.shape[0], device=dev) < a.motion_dropout
                 states = torch.where(hide[:, None, None], states[:, -1:].expand_as(states), states)
-            mean, gl, chunk, _ = model(img, tt["ages"], states, tt["cmd"], tt.get("det"))
+            # models with the lane decision steer by the recorded one (teacher forcing)
+            mean, gl, chunk, _ = model(img, tt["ages"], states, tt["cmd"], tt.get("det"),
+                                       lane=tt["lane"] if model.lane_shift else None)
         else:
             mean, gl, _ = model(img, tt["states"], tt["cmd"])
         has_route = (tt["cmd"][:, N_CMD:].abs().sum(1) > 0).float()
@@ -324,6 +342,18 @@ def main(argv=None) -> None:
             m["hit_shift"] = float(((gl.argmax(1) == tt["gear"]) & shift).sum())
             m["n_brake"] = float(moving_brake.sum())
             m["err_brake"] = float(((mean[:, 2] - tt["ctl"][:, 2]).abs() * moving_brake).sum())
+        if a.arch == "transformer" and model.lane_shift:
+            known = tt["lane"] >= 0
+            if known.any():
+                ce = torch.nn.functional.cross_entropy(model.last_lane, tt["lane"].clamp(min=0), reduction="none")
+                loss = loss + a.lane_weight * (ce * known.float()).sum() / known.sum()
+                if not train:  # the decision it would drive by (lane_decision) against the recorded one
+                    said = lane_decision(model.last_lane, tt["cmd"][:, N_CMD - 1] * 100.0)
+                    m["n_lane"] = float(known.sum())
+                    m["n_move"] = float((known & (tt["lane"] > 0)).sum())
+                    m["hit_move"] = float((known & (tt["lane"] > 0) & (said == tt["lane"])).sum())
+                    m["said_move"] = float((known & (said > 0)).sum())
+                    m["false_move"] = float((known & (said > 0) & (said != tt["lane"])).sum())
         if a.arch == "transformer":
             lc = chunk_loss(chunk, tt["chunk"], tt["mask"])
             m["chunk_l1"] = float(lc)
@@ -364,9 +394,11 @@ def main(argv=None) -> None:
     vidx = np.sort(np.random.default_rng(1).permutation(len(va.items))[:6000])  # fixed spread-out val subset
     pick, w = None, np.ones(len(tr.items))
     for on, key, mult, what in ((a.detail, "det", a.detail_weight, "lamp colours"),
-                                (route_dim, "route", a.route_weight, "the route preview")):
+                                (route_dim, "route", a.route_weight, "the route preview"),
+                                (a.lane_shift, "lane_rec", a.lane_draw, "the lane decision")):
         if on and mult != 1.0:
-            has = np.array([bool(ep.get(key)) if key == "route" else key in ep for ep in tr.eps])[tr.items[:, 0]]
+            has = np.array([bool(ep.get(key)) if key in ("route", "lane_rec") else key in ep for ep in tr.eps])
+            has = has[tr.items[:, 0]]
             w = w * np.where(has, mult, 1.0)
             pick = w / w.sum()
             print(f"recordings with {what}: {has.mean():.1%} of the steps, {(pick * has).sum():.1%} of the draws",
@@ -399,7 +431,8 @@ def main(argv=None) -> None:
         counts = {k: vm.pop(k, 0.0) for k in ("n_shift", "hit_shift", "n_brake", "err_brake", "n_speed", "err_speed",
                                               "n_jct", "hit_jct", "n_red", "hit_red", "n_hold", "hit_hold",
                                               "n_go", "hit_go", "n_route", "err_pursuit", "err_route_steer",
-                                              "n_focus", "err_focus_pursuit", "err_focus")}  # fmt: skip
+                                              "n_focus", "err_focus_pursuit", "err_focus",
+                                              "n_lane", "n_move", "hit_move", "said_move", "false_move")}  # fmt: skip
         row = {"epoch": epoch, "train_loss": tot / max(steps_per_epoch, 1), "val_loss": vl / nb,
                **{k: v / nb for k, v in vm.items()},
                "shift_acc": counts["hit_shift"] / max(counts["n_shift"], 1.0), "n_shift": int(counts["n_shift"]),
@@ -413,6 +446,9 @@ def main(argv=None) -> None:
                "focus_pursuit_l1": counts["err_focus_pursuit"] / max(counts["n_focus"], 1.0),
                "focus_steer_l1": counts["err_focus"] / max(counts["n_focus"], 1.0), "n_focus": int(counts["n_focus"]),
                "go_recall": counts["hit_go"] / max(counts["n_go"], 1.0), "n_go": int(counts["n_go"]),
+               "move_recall": counts["hit_move"] / max(counts["n_move"], 1.0), "n_move": int(counts["n_move"]),
+               "move_precision": 1.0 - counts["false_move"] / max(counts["said_move"], 1.0),
+               "n_lane": int(counts["n_lane"]),
                "wall_s": round(time.time() - t0), "peak_gb": round(peak_memory_gb(), 2)}  # fmt: skip
         if dev.type == "mps":
             torch.mps.empty_cache()
@@ -427,7 +463,7 @@ def main(argv=None) -> None:
                     "epochs_done": epoch + 1, "init": a.init, "speed": a.arch == "transformer" and tr.has_speed,
                     "target": a.speed_target, "detail": DETAIL if a.detail else 0, "blind_wheel": a.blind_wheel,
                     "stop_head": stop_head,
-                    "route": route_dim, "route_steer": a.route_steer,
+                    "route": route_dim, "route_steer": a.route_steer, "lane_shift": a.lane_shift,
                     "params": n_params, "train_files": tr_files, "val_files": val_files}, tmp)  # fmt: skip
         os.replace(tmp, os.path.join(a.out, "policy.pt"))
     print(f"saved {a.out}/policy.pt ({a.arch}, {n_params / 1e6:.2f} M params, best val {best[0]:.4f})")

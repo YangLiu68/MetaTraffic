@@ -47,7 +47,13 @@ WHEEL = 9  # index of the steering-wheel angle in the state vector (env._observe
 # parts missing from older checkpoints (they start untrained): the speed target, the junction-control
 # probe, the detail-token projection and the light reader with its input to the policy (both
 # projections start at zero, so a warm start drives as before)
-NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.", "route_proj.", "hold_head.")
+NEW_PARTS = ("speed_head.", "ctl_head.", "det_proj.", "light.", "light_proj.", "route_proj.", "hold_head.", "lane_head.")
+# the lane decision (models with ``lane_shift``): keep the preview's lane, or drive one lane to its left / right
+LANE_W = 3.5  # m between lane centres where there is more than one lane each way (config.MAIN)
+LANE_NEAR = (1, 2, 3)  # preview points (5, 10, 15 m) where the autopilot's path is compared with the preview
+LANE_MIN_DIST = 15.0  # m to the next junction: closer, the lanes end in turns and the paths are not comparable
+LANE_CONF = 0.6  # probability the decision needs to move over a lane ...
+LANE_KEEP_CONF = 0.4  # ... and to stay over once moving (TransformerRunner)
 
 
 def _torch():
@@ -112,7 +118,8 @@ def colour_tokens(images: np.ndarray) -> np.ndarray:
 
 def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int = 8, state_dim: int = 12,
                      cmd_dim: int = 7, n_gears: int = 7, feat_dim: int = FEAT, detail_dim: int = 0,
-                     blind_wheel: bool = False, route_dim: int = 0, route_steer: bool = False):  # fmt: skip
+                     blind_wheel: bool = False, route_dim: int = 0, route_steer: bool = False,
+                     lane_shift: bool = False):  # fmt: skip
     """``blind_wheel``: hide the steering-wheel angle (state[9]) from the policy. The expert steers
     smoothly, so the angle the wheel already has predicts the next steering label well, and a model
     that sees it leans on it: d14 moved its steering 0.4 per unit of wheel angle given and, in bends
@@ -130,7 +137,15 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
     the autopilot's steering labels to 0.017 (mean error; 0.04 in bends), while d16, which had the
     preview as an input, stayed at 0.07 and steered bends at half the label: it barely used it. The
     cameras are left with what the map cannot know: lane changes around fountains, closures and
-    stopped cars. Where there is no preview (older recordings) the pursuit term is 0."""
+    stopped cars. Where there is no preview (older recordings) the pursuit term is 0.
+
+    ``lane_shift`` (with ``route_steer``): a decision, keep the preview's lane or drive one lane to
+    its left or right (``lane_head``, logits; label ``lane_label``), and pure pursuit on the preview
+    moved over by ``LANE_W`` with the autopilot's lane-change look-ahead. The autopilot leaves the
+    preview for a few seconds at a time (a lane change round a fountain or kerbside water); a
+    correction learned with L1 settles on the median, no change, unless it is sure, so it never
+    moved over. Training feeds the recorded decision (teacher forcing; ``lane``), driving the model's
+    own when it is sure (``LANE_CONF``), never within ``LANE_MIN_DIST`` of a junction."""
     torch, nn = _torch()
 
     class DriveFormer(nn.Module):
@@ -178,6 +193,12 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.n_cams = n_cams
             self.blind_wheel = blind_wheel
             self.route_steer = route_steer and route_dim > 0
+            self.lane_shift = lane_shift and self.route_steer
+            if self.lane_shift:
+                self.lane_head = nn.Linear(d, 3)  # keep / one lane left / one lane right (logits)
+                nn.init.zeros_(self.lane_head.weight)  # a warm start keeps its lane until it learns
+                with torch.no_grad():
+                    self.lane_head.bias.copy_(torch.tensor([2.0, 0.0, 0.0]))
             keep = torch.ones(state_dim)
             keep[WHEEL] = 0.0
             self.register_buffer("state_keep", keep, persistent=False)
@@ -186,9 +207,11 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             a = age[..., None] * self.freqs
             return self.time_proj(torch.cat([a.sin(), a.cos()], dim=-1))
 
-        def forward(self, img, ages, states, command, det=None):
+        def forward(self, img, ages, states, command, det=None, lane=None, lane_prev=None):
             """img (B, T, N, 15, feat_dim); ages (B, T) s; states (B, T, 12); command (B, 7 [+ route_dim]);
-            det (B, T, N, 15, detail_dim): lamp-colour detail / 255 (``colour_tokens``; models with detail_dim)."""
+            det (B, T, N, 15, detail_dim): lamp-colour detail / 255 (``colour_tokens``; models with detail_dim).
+            Models with ``lane_shift``: ``lane`` (B,) the recorded decision to steer by (-1: not recorded,
+            keep), else its own; ``lane_prev`` (B,) the decision it drove by a step ago (``lane_decision``)."""
             b, t, n, k, _ = img.shape
             dev = img.device
             if self.blind_wheel:
@@ -228,7 +251,15 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.last_pedal_logits = raw[:, 1:3]  # for a loss that never saturates (see bc_loss)
             steer = raw[:, 0]
             if self.route_steer:  # a correction to pure pursuit on the route preview
-                base = route_pursuit(command[:, self.cmd_dim:self.cmd_dim + self.route_dim], states[:, -1, 0] * 15.0)
+                route = command[:, self.cmd_dim:self.cmd_dim + self.route_dim]
+                look = None
+                if self.lane_shift:
+                    self.last_lane = self.lane_head(qa)
+                    if lane is None:
+                        lane = lane_decision(self.last_lane, command[:, self.cmd_dim - 1] * 100.0, lane_prev)
+                    self.last_lane_k = lane.clamp(min=0)
+                    route, look = shift_route(route, self.last_lane_k)
+                base = route_pursuit(route, states[:, -1, 0] * 15.0, look)
                 self.last_pursuit = base
                 steer = steer + torch.atanh(base.clamp(-0.995, 0.995))
             mean = torch.stack([torch.tanh(steer), torch.sigmoid(raw[:, 1]), torch.sigmoid(raw[:, 2])], dim=1)
@@ -260,11 +291,55 @@ def target_output(v_ref, speed, target: str = "accel"):
     return ((v_ref - speed) / LOOK).clamp(-8.0, 2.5) / ACCEL_SCALE
 
 
-def route_pursuit(route, speed):
+def lane_label(command: np.ndarray, exp_route: np.ndarray) -> np.ndarray:
+    """The lane decision the autopilot drove by (labels for ``lane_head``): 0 keep the preview's lane,
+    1 one lane left of it, 2 one lane right; -1 where it cannot be told (no preview, no recorded
+    path, within ``LANE_MIN_DIST`` of a junction). ``command`` (T, CMD_DIM) as recorded, ``exp_route``
+    (T, 14): the path the autopilot steered by, as the preview (``env.expert_action`` "route")."""
+    from .env import N_CMD, ROUTE_SCALE
+
+    g = command[:, N_CMD:].reshape(len(command), -1, 2) * ROUTE_SCALE
+    e = exp_route.reshape(len(exp_route), -1, 2) * ROUTE_SCALE
+    off = (e[:, LANE_NEAR, 1] - g[:, LANE_NEAR, 1]).mean(1)  # m to the left of the preview
+    ok = (np.abs(g).sum((1, 2)) > 0) & (np.abs(e).sum((1, 2)) > 0) & (command[:, N_CMD - 1] * 100.0 > LANE_MIN_DIST)
+    k = np.where(off > LANE_W / 2, 1, np.where(off < -LANE_W / 2, 2, 0))
+    return np.where(ok, k, -1).astype(np.int64)
+
+
+def lane_decision(logits, dist, prev=None):
+    """The lane to drive by from ``lane_head`` logits (B, 3): a move needs ``LANE_CONF`` (staying with the
+    move it is making, ``prev``, ``LANE_KEEP_CONF``) and ``dist`` (B,) m to the next junction above
+    ``LANE_MIN_DIST``; else 0, keep."""
+    torch, _ = _torch()
+    p = logits.softmax(-1)
+    conf, k = p.max(-1)
+    need = torch.full_like(conf, LANE_CONF)
+    if prev is not None:
+        need = torch.where(k == prev, torch.full_like(conf, LANE_KEEP_CONF), need)
+    return torch.where((k > 0) & (conf >= need) & (dist > LANE_MIN_DIST), k, torch.zeros_like(k))
+
+
+def shift_route(route, k):
+    """The route preview (B, 14) moved ``LANE_W`` to the left (k = 1) or right (k = 2) and the look-ahead
+    the autopilot changes lanes with (``expert.CHANGE_LOOK``; None where nothing moves)."""
+    torch, _ = _torch()
+    from .env import ROUTE_SCALE
+    from .expert import CHANGE_LOOK
+
+    side = (k == 1).to(route.dtype) - (k == 2).to(route.dtype)
+    has = (route.abs().sum(1) > 0).to(route.dtype)
+    out = route.clone()
+    out[:, 1::2] = out[:, 1::2] + (side * has * LANE_W / ROUTE_SCALE)[:, None]
+    look = torch.where(side != 0, torch.full_like(side, CHANGE_LOOK), torch.zeros_like(side))
+    return out, look
+
+
+def route_pursuit(route, speed, min_look=None):
     """The autopilot's pure-pursuit steering (``ExpertDriver._steer``) on the route preview: ``route``
     (B, 14) as ``env.route_preview`` gives it (points ``ROUTE_AHEAD`` m along the path past the front
     bumper, car frame, / ``ROUTE_SCALE``), ``speed`` (B,) m/s -> steering (B,) in [-1, 1]; 0 where the
-    preview is all zeros. Look-ahead 4 + 0.55 v m (5-22) from the rear axle, as the autopilot's."""
+    preview is all zeros. Look-ahead 4 + 0.55 v m (5-22) from the rear axle, as the autopilot's, and at
+    least ``min_look`` (B,) m where given (its lane changes)."""
     torch, _ = _torch()
     from ..backends.mujoco.vehicle import STEER_MAX, WHEEL_BASE
     from .env import EGO_LENGTH, ROUTE_AHEAD, ROUTE_SCALE
@@ -275,6 +350,8 @@ def route_pursuit(route, speed):
     pts = route[:, : 2 * len(ROUTE_AHEAD)].reshape(b, -1, 2) * ROUTE_SCALE
     ahead = torch.tensor(ROUTE_AHEAD, device=route.device, dtype=route.dtype)
     ld = (4.0 + 0.55 * speed.abs()).clamp(5.0, 22.0)
+    if min_look is not None:
+        ld = torch.maximum(ld, min_look.to(ld.dtype)).clamp(max=22.0)
     d = ld - (EGO_LENGTH / 2 + WHEEL_BASE / 2)  # arc past the bumper of the point ld past the rear axle
     i = torch.searchsorted(ahead, d.contiguous()).clamp(1, len(ROUTE_AHEAD) - 1)
     w = ((d - ahead[i - 1]) / (ahead[i] - ahead[i - 1]))[:, None]
@@ -381,6 +458,21 @@ class TransformerRunner:
         if self.full_stop is not None:
             self.full_stop.reset()
         self.v_ref = 0.0
+        self.lane_prev = 0  # the lane decision of the last step (models with lane_shift)
+        self.prev_route = None
+
+    def _lane_prev(self, command, torch, dev):
+        """The move the car is making, for ``lane_decision``; none once the preview jumped toward it
+        (the tracker put the car in the new lane: the preview now runs where it was heading)."""
+        from .env import N_CMD, ROUTE_SCALE
+
+        y = float(np.mean(command[N_CMD:][1::2][list(LANE_NEAR)])) * ROUTE_SCALE
+        if self.prev_route is not None and self.lane_prev:
+            side = 1.0 if self.lane_prev == 1 else -1.0
+            if (y - self.prev_route) * side > LANE_W / 2:
+                self.lane_prev = 0
+        self.prev_route = y
+        return torch.tensor([self.lane_prev], device=dev)
 
     def __call__(self, obs: dict) -> dict:
         torch, _ = _torch()
@@ -399,8 +491,12 @@ class TransformerRunner:
         st = torch.stack([self.states[i] for i in idx])[None]
         cm = torch.as_tensor(obs["command"][None], device=dev)
         det = torch.stack([self.details[i] for i in idx])[None] if self.model.detail_dim else None
+        lane_prev = self._lane_prev(obs["command"], torch, dev) if getattr(self.model, "lane_shift", False) else None
         with torch.no_grad():
-            mean, gl, _, _ = self.model(img, torch.as_tensor(ages[None], dtype=torch.float32, device=dev), st, cm, det)
+            mean, gl, _, _ = self.model(img, torch.as_tensor(ages[None], dtype=torch.float32, device=dev), st, cm, det,
+                                        lane_prev=lane_prev)
+        if lane_prev is not None:
+            self.lane_prev = int(self.model.last_lane_k[0])
         keep = HIST * STRIDE + 1
         if len(self.frames) > keep:  # only the history window is needed
             drop = len(self.frames) - keep

@@ -276,8 +276,14 @@ class DrivingEnv:
             return self._expert_cache[1]
         st = self.car.state(self.dt)
         steer, throttle, brake, gear = self.expert.act(st, self.dt)
-        # "speed": the target speed behind the pedals (see control.py), a label for agents that set one
-        act = {"control": np.array([steer, throttle, brake], np.float32), "gear": gear, "speed": self.expert.v_ref}
+        # "speed": the target speed behind the pedals (see control.py), a label for agents that set one;
+        # "route": the path it steers by, as the route preview shows the planned one (it leaves the
+        # preview's lane to get round a fountain, a closure or deep water: a label for a lane decision)
+        v = self.tracker.veh
+        on = v is not None and not v.removed and v.state == "drive"
+        route = self.path_preview(self.expert.last_path, st) if on else np.zeros(2 * len(ROUTE_AHEAD), np.float32)
+        act = {"control": np.array([steer, throttle, brake], np.float32), "gear": gear, "speed": self.expert.v_ref,
+               "route": route}
         self._expert_cache = (self._steps, act)
         return act
 
@@ -462,12 +468,18 @@ class DrivingEnv:
         the car is on no lane). Past the end of the known path it continues straight. It moves over
         to the lane the planned turn needs (``EgoTracker.guided_path``; recordings before commit
         "Route preview with lane guidance" stay in the current lane)."""
-        out = np.zeros(2 * len(ROUTE_AHEAD), np.float32)
         v = self.tracker.veh
         if v is None or v.removed or v.state != "drive":
+            return np.zeros(2 * len(ROUTE_AHEAD), np.float32)
+        return self.path_preview(self.tracker.guided_path(60.0), st)
+
+    def path_preview(self, path, st=None) -> np.ndarray:
+        """Any path (N, 2) as ``route_preview`` gives the planned one."""
+        out = np.zeros(2 * len(ROUTE_AHEAD), np.float32)
+        if path is None or len(path) < 2:
             return out
         st = st if st is not None else self.car.state(self.dt)
-        pl = Polyline(self.tracker.guided_path(60.0))
+        pl = Polyline(path)
         c, s_ = math.cos(st.yaw), math.sin(st.yaw)
         half = self.tracker.length / 2
         s0, _ = pl.project((st.x + c * half, st.y + s_ * half))
