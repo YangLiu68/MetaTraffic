@@ -37,7 +37,10 @@
    the preview moved over by the recorded decision (``--lane-draw``: draw those recordings more).
    Below ``control.STOP_DOMAIN`` m/s a yes/no output learns whether the autopilot stops
    (``--stop-weight``): waiting at a stop line its target speed sits just inside cruise control's
-   hold band, and a regressed target spills over it and creeps across the line.
+   hold band, and a regressed target spills over it and creeps across the line. A standstill of
+   the autopilot's over ``STUCK_HOLD`` steps, far from a junction, is a flooded dead end it cannot
+   leave (fountains are permanent, side streets have one lane), not a wait to copy: those steps
+   have no speed label (``stuck_holds``).
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -60,6 +63,21 @@ from .jpeg import decode
 from .transformer import DETAIL, FEAT, HORIZON, N_TOK, history_index, lane_label, target_output
 
 FOCUS_RESID = 0.05  # steering (of full lock) the autopilot departs from pure pursuit by on a --focus step
+STUCK_HOLD = 300  # steps (30 s): a standstill the autopilot holds this long ...
+STUCK_DIST = 30.0  # m: ... this far from the next junction is a dead end, not a wait
+
+
+def stuck_holds(v: np.ndarray, target: np.ndarray, dist: np.ndarray) -> np.ndarray:
+    """Steps of an episode where the autopilot stands still (speed ``v`` and its target below the hold
+    band) for over ``STUCK_HOLD`` steps with the next junction (``dist``, m) over ``STUCK_DIST`` m away,
+    i.e. stuck: copying them taught d20 / d21 to stand still at the start of a route (3 flood routes)."""
+    hold = (v < HOLD_SPEED) & (np.nan_to_num(target, nan=1.0) < HOLD)
+    edges = np.diff(np.r_[0, hold.astype(np.int8), 0])
+    out = np.zeros(len(v), bool)
+    for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if b - a > STUCK_HOLD and np.median(dist[a:b]) > STUCK_DIST:
+            out[a:b] = True
+    return out
 
 
 def peak_memory_gb() -> float:
@@ -119,6 +137,7 @@ class Demos:
             jct = z["ctl"].astype(np.int64) if "ctl" in z.files else np.full(n, -1, np.int64)  # -1: not recorded
             cmd = np.zeros((n, CMD_DIM), np.float32)  # recordings older than the route preview: zeros there
             cmd[:, : z["command"].shape[1]] = z["command"]
+            speed[stuck_holds(z["state"][:, 0] * 15.0, speed, cmd[:, N_CMD - 1] * 100.0)] = np.nan
             self.eps.append({"raw": cache_features(f, enc, cache_dir), "state": z["state"].astype(np.float32),
                              "command": cmd, "control": z["control"].astype(np.float32),
                              "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip

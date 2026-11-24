@@ -498,3 +498,20 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
         m.lane_head.bias.copy_(torch.tensor([0.0, 0.0, 4.0]))  # sure: one lane right
         steer = m(*x)[0][0, 0]
         assert int(m.last_lane_k[0]) == 2 and float(steer) < -0.1
+
+
+def test_stuck_holds_drop_dead_ends_but_keep_waits_at_junctions():
+    from metatraffic3d.driving.train_bc import STUCK_HOLD, stuck_holds
+
+    n = 3 * STUCK_HOLD
+    v, target, dist = np.full(n, 8.0), np.full(n, 8.0), np.full(n, 80.0)
+    v[100:100 + STUCK_HOLD + 50] = 0.0  # stuck mid-block: the autopilot holds for over 30 s
+    target[100:100 + STUCK_HOLD + 50] = 0.0
+    v[-STUCK_HOLD - 20:] = 0.0  # as long a wait, but at a red light 3 m from the line
+    target[-STUCK_HOLD - 20:] = 0.0
+    dist[-STUCK_HOLD - 20:] = 3.0
+    v[20:60], target[20:60] = 0.0, 0.0  # a short stop far from a junction (traffic)
+    target[70:80] = np.nan  # no label recorded
+    out = stuck_holds(v, target, dist)
+    assert out[100:100 + STUCK_HOLD + 50].all()
+    assert out.sum() == STUCK_HOLD + 50
