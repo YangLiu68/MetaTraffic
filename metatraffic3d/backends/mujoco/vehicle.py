@@ -3,7 +3,7 @@
 Action (what an end-to-end policy outputs):
     steer    in [-1, 1]  road-wheel angle target (full lock = 0.6 rad), rate-limited
     throttle in [0, 1]   engine torque request
-    brake    in [0, 1]   brake torque on all four wheels
+    brake    in [0, 1]   brake torque on all four wheels, with anti-lock (ABS)
     gear     in {R, N, 1, 2, 3, 4, 5}  (index 0..6); shifting takes 0.35 s with no drive torque
 
 Physics: free chassis (1300 kg) on four sprung wheels with tyre contacts (friction set by the
@@ -42,6 +42,8 @@ STEER_MAX = 0.6
 STEER_RATE = 0.9  # rad/s
 TC_SLIP = 0.5  # m/s: a driven wheel turning this much faster than the ground under it is spinning
 TC_GAIN = 400.0  # N m of traction-control brake per m/s of spin beyond TC_SLIP
+ABS_SLIP = 0.15  # a braked wheel may turn this share slower than the ground under it before the ABS lets off
+ABS_BAND = 0.15  # ... and lets off fully at ABS_SLIP + ABS_BAND (a wheel about to lock)
 SHIFT_TIME = 0.35
 BODY_MASS = 1231.0  # kg: the sprung chassis and cabin
 SUSP_K = 35000.0  # N/m per wheel: about 1.7 Hz with a quarter of the body on each spring
@@ -224,8 +226,9 @@ class EgoCar:
             t_engine -= (1 - self.throttle) * 25.0 * min(rpm / 3000.0, 1.0)  # engine braking
             drive = t_engine * ratio * FINAL_DRIVE * 0.9
         tc = self._traction_control(omega, drive) if drive != 0.0 else {}
+        keep = self._anti_lock(omega) if self.brake > 0.0 else {}
         for w in ("fl", "fr", "rl", "rr"):
-            brake = -self.brake * BRAKE_TORQUE * math.tanh(omega[w] / 0.5)
+            brake = -self.brake * BRAKE_TORQUE * math.tanh(omega[w] / 0.5) * keep.get(w, 1.0)
             torque = brake + (drive / 2 - tc.get(w, 0.0) if w in ("rl", "rr") else 0.0)
             d.ctrl[self.torque_act[w]] = torque
         # standing water and external pushes
@@ -248,6 +251,25 @@ class EgoCar:
             if sub > 0.0:
                 f[2] += 1000.0 * 9.81 * HULL_FILL * HULL_AREA * sub - 0.5 * 1000.0 * HULL_AREA * abs(vz) * vz
         d.xfrc_applied[self.body] = f
+
+    def _anti_lock(self, omega: dict) -> dict:
+        """Share of the brake torque each wheel keeps: the ABS of any modern car lets off a wheel that
+        is about to lock, so the tyre keeps rolling and the car still steers while braking hard.
+
+        Full brake (2600 N m a wheel) is about three times what the tyres can put on a dry road: without
+        it a hard stop locked all four wheels, even at 40 % brake in the rain, and a sliding car goes
+        straight on whatever the wheel says (and turns on a cambered street) into whatever is there."""
+        d, dof = self.d, self.root_dof
+        fx, fy = d.xmat[self.body][0], d.xmat[self.body][3]  # heading (body x axis) in the world
+        v = d.qvel[dof] * fx + d.qvel[dof + 1] * fy
+        yaw_rate = d.qvel[dof + 5]
+        out = {}
+        for w, side in (("fl", 1.0), ("fr", -1.0), ("rl", 1.0), ("rr", -1.0)):
+            ground = v - yaw_rate * side * TRACK / 2  # speed of the ground under the wheel
+            if abs(ground) > 1.0:
+                slip = 1.0 - omega[w] * WHEEL_R / ground  # 0 rolling, 1 locked
+                out[w] = float(np.clip(1.0 - (slip - ABS_SLIP) / ABS_BAND, 0.0, 1.0))
+        return out
 
     def _traction_control(self, omega: dict, drive: float) -> dict:
         """Brake a driven wheel that spins, as the traction control of any modern car does.

@@ -176,3 +176,27 @@ def test_traction_control_brakes_a_spinning_driven_wheel():
     omega = {"fl": 0.0, "fr": 0.0, "rl": 3.0 / 0.33, "rr": 0.0}  # the left rear wheel spins at 3 m/s
     tc = car._traction_control(omega, 2000.0)
     assert set(tc) == {"rl"} and 0.0 < tc["rl"] <= 1000.0
+
+
+def test_anti_lock_brakes_keep_the_wheels_turning_and_the_car_steering():
+    # full brake from 10 m/s in the rain: the wheels keep rolling and a turned wheel still turns the car
+    xml = (f'<mujoco><compiler angle="radian"/><option timestep="0.002" integrator="implicitfast"/>'
+           f'<worldbody><geom type="plane" size="500 500 1" contype="1" conaffinity="1"/>{ego_xml()}</worldbody>'
+           f'<actuator>{ego_actuators()}</actuator></mujoco>')  # fmt: skip
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    car = EgoCar(m, d)
+    car.place(0, 0, 0.1, 0.0, 10.0)
+    car.set_friction(0.65, road=[0])
+    car.act(0.3, 0.0, 1.0, "3")
+    for _ in range(250):
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    st = car.state(0.05)
+    wheels = [d.qvel[i] * 0.33 for i in car.spin_dof.values()]
+    assert 5.0 < st.speed < 8.0 and min(wheels) > 0.5 * st.speed  # braking hard, not locked
+    for _ in range(1500):
+        car.apply(0.002)
+        mujoco.mj_step(m, d)
+    st = car.state(0.05)
+    assert abs(st.speed) < 0.3 and math.degrees(st.yaw) > 11.0  # stopped, and it turned on the way
