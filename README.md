@@ -54,6 +54,7 @@ reproducible from seeds, which makes held-out evaluation on unseen cities a one-
 - [World generation](#world-generation)
 - [Traffic, pedestrians and incidents](#traffic-pedestrians-and-incidents)
 - [The driving environment (`DrivingEnv`)](#the-driving-environment-drivingenv)
+- [The camera-only agent (DriveFormer)](#the-camera-only-agent-driveformer)
 - [The multi-agent taxi environment (`TaxiEnv`)](#the-multi-agent-taxi-environment-taxienv)
 - [Simulator backends](#simulator-backends)
 - [Scale and performance](#scale-and-performance)
@@ -346,7 +347,7 @@ physics.
 |---|---|---|
 | `images` | `(n_cams, H, W, 3)` uint8 | camera images; default 4 cameras (main, both pillars, rear) at 160x96 |
 | `state` | `(12,)` float32 | speed, engine rpm, gear one-hot (R, N, 1-5), steering angle, road pitch, gear-shift flag |
-| `command` | `(7,)` float32 | route command one-hot (follow, left, right, straight, U-turn, arrive) and the distance to the next junction |
+| `command` | `(21,)` float32 | route command one-hot (follow, left, right, straight, U-turn, arrive), the distance to the next junction, and the route preview: the planned path 2-40 m ahead in the car's frame, as a sat-nav draws it (7 points, including the move to the lane the next turn needs) |
 
 The camera rig (`cameras.py`) mirrors a production layout; any subset can be selected with
 `cameras=(...)` and any resolution with `image_size=(W, H)`:
@@ -511,6 +512,81 @@ scenario an agent can learn from cameras alone:
   7406127, sprung wheels and the 30 m look-ahead).
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
   `--policy` it replays any evaluation route with an agent checkpoint instead of the autopilot.
+
+## The camera-only agent (DriveFormer)
+
+`driving/transformer.py`, trained by `driving/train_bc.py`, run by `driving/policy.load_policy`.
+It drives from the four 160x96 cameras, its own dashboard (speed, rpm, gear, wheel angle, slope)
+and the route as a sat-nav shows it. It gets no lane graph of the junction, no other road users
+and no water or fountain positions: those it has to see.
+
+**Model.** Every camera frame goes once through a frozen ImageNet ResNet-18, whose 3x5 feature grid
+(compressed to 64 dimensions) keeps *where* things are. The last four frames of every camera, 0.2 s
+apart, become tokens with a Fourier embedding of their age, next to one state token per frame, one
+route token and three query tokens (the action now, the next second of actions, a value for RL). A
+traffic light 40 m away is a 2-pixel lamp that the ResNet features lose (a linear probe read red vs
+not red at chance, 57-63%), so each image token also carries the strongest red, green and amber of
+its 2x2 sub-cells, taken from the raw frame before JPEG blurs the lamp away (`colour_tokens`, 91%
+on the same probe), and a small light reader turns them into what the next junction asks for
+(nothing, green, yellow, red, stop sign).
+
+**How it drives.**
+
+* *Steering*: the autopilot's own pure pursuit on the route preview plus a learned correction,
+  `steer = tanh(atanh(pursuit) + correction)`. The preview (`env.route_preview`) is the planned
+  path 2-40 m ahead, including the move to the lane the next turn needs
+  (`EgoTracker.guided_path`). Steering outright, the policy turned half as far as the autopilot on
+  bends (0.24 vs 0.49 of full lock in turns) and clipped parked cars; pure pursuit on the preview
+  matches the autopilot's steering to 0.016 on held-out recordings.
+* *Speed*: a target speed for the autopilot's cruise control and gearbox (`control.py`). Cloned
+  pedals fail in closed loop: too little throttle on a slope, the same camera frame again, too
+  little throttle again, and the car never moves. The target is learned as an acceleration
+  (learned as a speed, it copied the speedometer). Below 2 m/s a yes/no output decides between
+  holding and moving off; a regressed target lands within its error of the 0.2 m/s hold band, and
+  it crept over stop lines.
+* *Rules on top of the outputs* (`control.StopSign`, `control.FullStop`): come to a full stop at a
+  stop sign (the light reader says "stop sign", the route command gives the distance to the line),
+  then go; stop at the destination.
+
+**Training.** Behaviour cloning on autopilot demonstrations, then rounds of DAgger: the agent
+drives, the autopilot takes over for a few seconds at random (30% of the time), and every frame is
+labelled with what the autopilot would do there; half of the episodes are flooded. Against the
+copycat problem of cloning from histories it up-weights the rare decisions (gear changes,
+braking, pulling away), hides the past states of half the samples (ChauffeurNet's past motion
+dropout) and hides the steering-wheel angle (the policy copied it instead of reading the road).
+Evaluation always uses two cities that no training episode came from.
+
+**Results** (`evaluate`, 10 held-out routes per scenario; route completion, which varies by about
+8 points from one set of routes to another):
+
+| Agent | Flood | Standard | Rain |
+|---|---|---|---|
+| Autopilot (privileged: lanes, traffic, fountain positions) | 83% | 82% | 79% |
+| DriveFormer, learned steering and target speed, light reader | 30% | 24% | 27% |
+| + the route preview as an input | 32% | 26% | 37% |
+| + route steering (pure pursuit + correction) | **59%** | **51%** | **58%** |
+
+The last row never leaves the road (0 per km in all three scenarios, against 1.8 per km in the
+flood for the row above) and has no collision in the rain. Per km it still hits 1.1 fountains in
+the flood, runs 0.5-0.6 red lights and rolls through 1.3-2.6 stop signs. On the standard routes it
+drives as far and as fast as the autopilot (0.64 km at 16 km/h) but completes less of the route.
+The same weights scored 22% and 25% (flood, standard) before the preview showed the lane
+change a turn needs and before a junction entry without right of way kept its planned turn (it
+was matched to the best-fitting turn path, the wrong one 31% of the time, and the route then
+followed the wrong turn).
+
+**Next.** The learned correction is still close to zero (0.0278 vs 0.0277 for pure pursuit alone):
+the autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure
+or deep water, and an L1 loss settles on the typical value, zero. `train_bc --focus` weighs those
+steps more in recordings whose preview has the lane guidance. PPO fine-tuning
+(`driving/rl.py`) has so far made earlier checkpoints worse.
+
+```bash
+python -m metatraffic3d.driving.collect --driver expert --noise 0.3 --flood-share 0.5 --seeds 3 4 5 --out runs/data/demos
+python -m metatraffic3d.driving.train_bc --data runs/data/demos --arch transformer --detail --route-steer --out runs/bc
+python -m metatraffic3d.driving.collect --driver policy --checkpoint runs/bc/policy.pt --beta 0.3 --flood-share 0.5 --out runs/data/dagger1
+python -m metatraffic3d evaluate --drivers expert runs/bc/policy.pt --seeds 6 2 --episodes 5 --scenario flood
+```
 
 ---
 
