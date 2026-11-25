@@ -565,7 +565,8 @@ Evaluation always uses two cities that no training episode came from.
 | DriveFormer, learned steering and target speed, light reader | 30% | 24% | 27% |
 | + the route preview as an input | 32% | 26% | 37% |
 | + route steering (pure pursuit + correction) | 59% | 51% | 58% |
-| + full stops at stop signs and the destination | **60%** | **80%** | **74%** |
+| + full stops at stop signs and the destination | 60% | 80% | 74% |
+| + anti-lock brakes on the car (same weights) | **66%** | **75%** | **71%** |
 
 Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
 the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
@@ -573,20 +574,30 @@ showed the lane change a turn needs and before a junction entry without right of
 planned turn (it was matched to the best-fitting turn path, the wrong one 31% of the time, and the
 route then followed the wrong turn). The full-stop rule (same weights again) cuts the stop signs
 rolled through from 1.3-2.6 to 0.2 per km, and the standard routes no longer end waiting at one.
-Per km the last row still hits 1.1 fountains in the flood, runs 0.4-0.5 red lights and collides
+Per km that row still hits 1.1 fountains in the flood, runs 0.4-0.5 red lights and collides
 0.4 times in the flood, 0.2 times on the standard routes and never in the rain.
 
-These numbers were measured before the car had anti-lock brakes. Most flood collisions were the
-agent braking hard on a wet road: the wheels locked, the car slid sideways and hit a parked car.
-With anti-lock brakes the next checkpoint (59% in the flood before) completes 60% of the flood
-routes without a collision.
+The last row is the same weights once more, after the car got anti-lock brakes. Most flood
+collisions had been the agent braking hard on a wet road: the wheels locked and the car slid
+sideways into a parked car. With them it collides 0.16 times per km in the flood (0.38 before),
+never on the standard routes (0.16) and 0.19 times in the rain (never); the autopilot's numbers
+did not move. The 5 and 3 points lost on the standard and rainy routes are within the spread
+between evaluations.
 
-**Next.** The learned correction was close to zero (0.0278 vs 0.0277 for pure pursuit alone):
+**Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone):
 the autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure
-or deep water, and an L1 loss settles on the typical value, zero. `train_bc --focus` weighs those
-steps 5x in recordings whose preview has the lane guidance; on them the correction now beats pure
-pursuit (0.19 vs 0.26), but the route completion has not moved yet. PPO fine-tuning
-(`driving/rl.py`) has so far made earlier checkpoints worse.
+or deep water, and an L1 loss settles on the typical value, zero. Weighing those steps 5x
+(`train_bc --focus`) made the correction beat pure pursuit on them (0.19 vs 0.26) without moving the
+route completion. In the flood the agent's steering with the autopilot's pedals completes 52%, the
+autopilot's steering with the agent's pedals 70%: the agent drives at a fountain where the
+autopilot changes lanes. Recordings now keep the path the autopilot steered by, and
+`train_bc --lane-shift` learns from it a decision (keep the preview's lane, or one lane to the left
+or right) that moves the preview pure pursuit follows. The first try learned nothing: the new head
+trained at the fine-tuning rate of the rest of the model (now 10x). Two checkpoints trained on the
+newer flood recordings stood still from the start of three flood routes: in a flooded one-lane
+street a fountain closes the only lane and the autopilot waits there to the end of the episode;
+those standstills are no longer copied. PPO fine-tuning (`driving/rl.py`) has so far made earlier
+checkpoints worse.
 
 ```bash
 python -m metatraffic3d.driving.collect --driver expert --noise 0.3 --flood-share 0.5 --seeds 3 4 5 --out runs/data/demos
