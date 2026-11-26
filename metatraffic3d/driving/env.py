@@ -125,6 +125,7 @@ class DrivingEnv:
             "state": spaces.Box(-np.inf, np.inf, (12,), np.float32),
             "command": spaces.Box(-np.inf, np.inf, (CMD_DIM,), np.float32),
             "lanes": spaces.Box(0, 1, (2,), np.float32),
+            "guided": spaces.Box(0, 1, (1,), np.float32),
         })  # fmt: skip
 
     @property
@@ -462,7 +463,15 @@ class DrivingEnv:
         command[N_CMD - 1] = min(dist / 100.0, 1.0)
         command[N_CMD:] = self.route_preview(st)
         return {"images": np.stack([imgs[n] for n in self.cameras]), "state": state, "command": command,
-                "lanes": self.lanes_beside()}
+                "lanes": self.lanes_beside(), "guided": self.guided()}
+
+    def guided(self) -> np.ndarray:
+        """(1,): 1 where the route preview runs in the next lane over (``EgoTracker.guided_lane``: the car
+        is not in a lane that reaches the planned next street), as a navigation system's lane guidance."""
+        v = self.tracker.veh
+        if v is None or v.removed or v.on != LANE:
+            return np.zeros(1, np.float32)
+        return np.array([float(self.tracker.guided_lane() != v.elem)], np.float32)
 
     def lanes_beside(self) -> np.ndarray:
         """(left, right): 1 where the street has a lane in the car's direction beside the one the route

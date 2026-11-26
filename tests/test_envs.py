@@ -56,6 +56,7 @@ def test_driving_env_expert_drives(small_world, tmp_path):
         assert label["route"].shape == (2 * len(ROUTE_AHEAD),)  # the path it steers by, as the preview
         commands.append(obs["command"])
         beside.append(obs["lanes"])  # the map's lanes beside the car's: (left, right)
+        assert obs["guided"].shape == (1,) and float(obs["guided"][0]) in (0.0, 1.0)  # the preview one lane over
         routes.append(label["route"])
         obs, r, term, trunc, info = env.step(label)
         if term or trunc:

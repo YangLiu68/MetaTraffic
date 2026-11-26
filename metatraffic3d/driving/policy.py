@@ -211,7 +211,7 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     (``transformer.lane_decision``; default: the likeliest lane at ``transformer.LANE_CONF``), with
     ``lane_map`` only to a side where the map has a lane (``DrivingEnv.lanes_beside``). ``guide_look``
     (checkpoints with route steering): steer with the autopilot's lane-change look-ahead where the route
-    preview runs in the next lane (``transformer.guided_look``)."""
+    preview runs in the next lane over (obs["guided"], ``transformer.guided_look``)."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
     from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer

@@ -476,10 +476,10 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
     assert float(shift_route(torch.zeros(1, 14), torch.tensor([1]))[0].abs().sum()) == 0.0  # no preview: nothing
     # a preview in the next lane (a move the route needs): the autopilot's lane-change look-ahead, not full lock
     over = torch.tensor(preview(-LANE_W)[None], dtype=torch.float32)
-    assert float(guided_look(over)[0]) == CHANGE_LOOK and float(guided_look(route)[0]) == 0.0
+    assert float(guided_look(torch.tensor([1.0]))[0]) == CHANGE_LOOK and float(guided_look(torch.tensor([0.0]))[0]) == 0.0
     path = np.array([(x, -LANE_W) for x in np.linspace(-5.0, 60.0, 80)])
     want = ExpertDriver._steer(None, SimpleNamespace(x=0.0, y=0.0, yaw=0.0, speed=0.0), path, CHANGE_LOOK)
-    got = float(route_pursuit(over, torch.tensor([0.0]), guided_look(over))[0])
+    got = float(route_pursuit(over, torch.tensor([0.0]), guided_look(torch.tensor([1.0])))[0])
     assert got == pytest.approx(want, abs=0.03) and -0.4 < got < -0.1
     assert float(route_pursuit(over, torch.tensor([0.0]))[0]) < -0.8  # at 5 m
 

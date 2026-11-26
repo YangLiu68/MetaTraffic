@@ -98,8 +98,9 @@ def main(argv=None) -> None:
     ap.add_argument("--no-lane-map", action="store_true",
                     help="policies with the lane decision: may move to a side where the map has no lane")
     ap.add_argument("--guide-look", action="store_true",
-                    help="policies with route steering: where the route preview runs in the next lane (a move the "
-                         "route needs), steer with the autopilot's lane-change look-ahead (transformer.guided_look)")
+                    help="policies with route steering: where the route preview runs in the next lane over (a move "
+                         "the route needs, obs['guided']), steer with the autopilot's lane-change look-ahead "
+                         "(transformer.guided_look)")  # fmt: skip
     ap.add_argument("--no-road-rules", action="store_true",
                     help="policies with the stop output: no hand-written stop-sign and arrival stops (control.FullStop, "
                          "control.StopSign)")  # fmt: skip
