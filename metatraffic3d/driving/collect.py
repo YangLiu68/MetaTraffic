@@ -103,13 +103,16 @@ def main(argv=None) -> None:
     ap.add_argument("--tag", default=None, help="file name tag (default: the driver)")
     ap.add_argument("--flood-share", type=float, default=0.0,
                     help="share of episodes that are rainy with a flooded street (fountains, deep lanes) on the route")  # fmt: skip
+    ap.add_argument("--lane-move", type=float, default=None,
+                    help="DAgger with a lane-decision policy: evaluate --lane-move (move over when P(left) + P(right) "
+                         "reaches this)")  # fmt: skip
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     policy = None
     if a.driver == "policy":
         from .policy import load_policy
 
-        policy = load_policy(a.checkpoint)
+        policy = load_policy(a.checkpoint, lane_move=a.lane_move)
     for map_seed in a.seeds:
         cfg = SimConfig()
         cfg.map.seed = map_seed
