@@ -465,13 +465,15 @@ class DrivingEnv:
                 "lanes": self.lanes_beside()}
 
     def lanes_beside(self) -> np.ndarray:
-        """(left, right): 1 where the street has a lane in the car's direction beside the one it drives
-        in, as a lane-level navigation map has it; 0 on single-lane streets, parking lanes, junctions."""
+        """(left, right): 1 where the street has a lane in the car's direction beside the one the route
+        preview runs in (``EgoTracker.guided_lane``: the car's, or the next one over toward the lane the
+        planned turn needs; the lane decision is relative to it), as a lane-level navigation map has it;
+        0 on single-lane streets, parking lanes, junctions."""
         out = np.zeros(2, np.float32)
         v, net = self.tracker.veh, self.sim.net
         if v is None or v.removed or v.on != LANE:
             return out
-        lane = net.lanes[v.elem]
+        lane = net.lanes[self.tracker.guided_lane()]
         if lane.index >= 0:
             out[0] = float(lane.index + 1 < len(net.dedges[lane.dedge].drive))
             out[1] = float(lane.index > 0)

@@ -486,12 +486,16 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
     assert int(lane_decision(calm, far, torch.tensor([1]), move=0.5)[0]) == 1
     no_left, no_right = torch.tensor([[0.0, 1.0]]), torch.tensor([[1.0, 0.0]])  # the map's lanes beside
     assert int(lane_decision(sure, far, beside=no_left)[0]) == 0 and int(lane_decision(sure, far, beside=no_right)[0]) == 1
-    # move: whether is the model's (0.66 here), where the map's: the one side there is, or none
-    assert int(lane_decision(split, far, move=0.5, beside=no_left)[0]) == 2
-    assert int(lane_decision(sure, far, move=0.5, beside=no_left)[0]) == 2
-    assert int(lane_decision(split, far, move=0.5, beside=no_right)[0]) == 1
+    # move: only the sides the map has count to start one ...
+    assert int(lane_decision(split, far, move=0.5, beside=no_left)[0]) == 0  # right alone: 0.25
+    assert int(lane_decision(sure, far, move=0.5, beside=no_left)[0]) == 0  # left wished, none there
     assert int(lane_decision(split, far, move=0.5, beside=torch.zeros(1, 2))[0]) == 0
+    # ... but both keep one under way going (6:2: left 0.13 + right 0.04 >= 0.15)
+    dip = torch.log(torch.tensor([[0.83, 0.13, 0.04]]))
+    assert int(lane_decision(dip, far, torch.tensor([1]), move=0.3, beside=no_right)[0]) == 1
+    assert int(lane_decision(dip, far, torch.tensor([0]), move=0.3, beside=no_right)[0]) == 0
     assert int(lane_decision(calm, far, torch.tensor([2]), move=0.5, beside=no_left)[0]) == 2  # staying on: 0.42
+    assert int(lane_decision(calm, far, torch.tensor([1]), move=0.5, beside=no_left)[0]) == 0  # the left is gone
     slow, fast = torch.tensor([0.3]), torch.tensor([5.0])  # m/s: a move starts only once the car is moving
     assert int(lane_decision(sure, far, move=0.5, speed=slow)[0]) == 0
     assert int(lane_decision(sure, far, move=0.5, speed=fast)[0]) == 1

@@ -317,23 +317,31 @@ def lane_decision(logits, dist, prev=None, move=None, beside=None, speed=None):
     move it is making, ``prev``, ``LANE_KEEP_CONF``) and ``dist`` (B,) m to the next junction above
     ``LANE_MIN_DIST``; else 0, keep. ``move``: instead, move when P(left) + P(right) reaches it (half of it
     to stay with the move it is making), to the likelier side; a decision that fires earlier.
-    ``beside`` (B, 2): 1 where the map has a lane to the left / right (``DrivingEnv.lanes_beside``); a
-    side without one is never chosen. With ``move`` the model still decides whether to move (both
-    sides count), the map where to: the likelier side it has (the autopilot it learned from only ever
-    moves into those, so a wish for a side that is not there means "out of this lane"). ``speed`` (B,)
-    m/s: with ``move``, a move starts only at ``LANE_MIN_SPEED`` or faster (one under way goes on)."""
+    ``beside`` (B, 2): 1 where the map has a lane to the left / right of the preview's lane
+    (``DrivingEnv.lanes_beside``); a side without one is never chosen. With ``move``, only the sides the
+    map has count to start a move (a wish for the missing side, as the model keeps up for a while after a
+    move into the outer lane, is no reason to go the other way), but a move under way goes on while
+    P(left) + P(right) holds half the threshold (P(left) alone dipped below it on flood route 6:2 and the
+    car swerved back beside a fountain). ``speed`` (B,) m/s: with ``move``, a move starts only at
+    ``LANE_MIN_SPEED`` or faster."""
     torch, _ = _torch()
     p = logits.softmax(-1)
     side = torch.ones_like(p[:, 1:]) if beside is None else beside.to(p)
     if move is not None:
-        conf, k = p[:, 1:].sum(-1), (p[:, 1:] * side).argmax(-1) + 1
-        there = side.gather(1, (k - 1)[:, None])[:, 0] > 0
+        mine = p[:, 1:] * side  # the sides the map has
+        conf, k = mine.sum(-1), mine.argmax(-1) + 1
         need = torch.full_like(conf, move)
+        start = torch.ones_like(conf, dtype=torch.bool)
         if prev is not None:
-            need = torch.where(k == prev, torch.full_like(conf, move / 2), need)
+            prev = prev.to(k)
+            on = (prev > 0) & (side.gather(1, (prev.clamp(min=1) - 1)[:, None])[:, 0] > 0)
+            k = torch.where(on, prev, k)
+            conf = torch.where(on, p[:, 1:].sum(-1), conf)
+            need = torch.where(on, torch.full_like(conf, move / 2), need)
+            start = ~on
         if speed is not None:
-            start = torch.ones_like(there) if prev is None else k != prev
             need = torch.where(start & (speed < LANE_MIN_SPEED), torch.full_like(conf, 2.0), need)
+        there = side.gather(1, (k - 1)[:, None])[:, 0] > 0
         return torch.where(there & (conf >= need) & (dist > LANE_MIN_DIST), k, torch.zeros_like(k))
     p = p * torch.cat([torch.ones_like(p[:, :1]), side], dim=1)
     conf, k = p.max(-1)
