@@ -101,6 +101,9 @@ def main(argv=None) -> None:
                     help="policies with route steering: where the route preview runs in the next lane over (a move "
                          "the route needs, obs['guided']), steer with the autopilot's lane-change look-ahead "
                          "(transformer.guided_look)")  # fmt: skip
+    ap.add_argument("--junction-wait", type=float, default=0.0,
+                    help="policies with the stop output: seconds standing near a junction with the light reader sure of "
+                         "a green light or none before creeping on (0 = off; control.JUNCTION_WAIT is 20)")  # fmt: skip
     ap.add_argument("--no-road-rules", action="store_true",
                     help="policies with the stop output: no hand-written stop-sign and arrival stops (control.FullStop, "
                          "control.StopSign)")  # fmt: skip
@@ -113,7 +116,7 @@ def main(argv=None) -> None:
 
     kw = dict(one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold, stop_sign_wait=a.stop_sign_wait,
               road_rules=not a.no_road_rules, unfreeze_wait=a.unfreeze_wait, lane_move=a.lane_move,
-              lane_map=not a.no_lane_map, guide_look=a.guide_look)
+              lane_map=not a.no_lane_map, guide_look=a.guide_look, junction_wait=a.junction_wait)
     drivers = {d: ("expert" if d == "expert" else load_policy(d, **kw)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:

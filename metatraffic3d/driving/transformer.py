@@ -481,7 +481,7 @@ class TransformerRunner:
                  hold: float | None = None, stop_head: bool = False,
                  stop_sign_wait: float | None = None, road_rules: bool = True,
                  unfreeze_wait: float | None = None, lane_move: float | None = None,
-                 lane_map: bool = True, guide_look: bool = False) -> None:  # fmt: skip
+                 lane_map: bool = True, guide_look: bool = False, junction_wait: float = 0.0) -> None:  # fmt: skip
         from .control import HOLD, STOP_SIGN_WAIT, UNFREEZE_WAIT, FullStop, SpeedDriver, StopSign, Unfreeze
 
         self.model = model.to(encoder.dev).eval()
@@ -499,7 +499,8 @@ class TransformerRunner:
         self.cruise = SpeedDriver(DT, self.hold)
         self.stop_sign = StopSign(DT, (STOP_SIGN_WAIT if stop_sign_wait is None else stop_sign_wait) * road_rules)
         self.full_stop = FullStop() if road_rules else None  # with the stop output: full stops at signs, arrival
-        self.unfreeze = Unfreeze(DT, (UNFREEZE_WAIT if unfreeze_wait is None else unfreeze_wait) * road_rules)
+        self.unfreeze = Unfreeze(DT, (UNFREEZE_WAIT if unfreeze_wait is None else unfreeze_wait) * road_rules,
+                                 junction_wait * road_rules)
         self.reset()
 
     def reset(self) -> None:

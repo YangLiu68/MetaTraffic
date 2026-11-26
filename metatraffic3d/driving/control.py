@@ -34,6 +34,9 @@ UNFREEZE_WAIT = 5.0  # s standing still mid-block, no light or sign ahead, befor
 UNFREEZE_DIST = 20.0  # m: mid-block = this far from the next junction (nearer, waits for cross traffic are real)
 UNFREEZE_GO = 1.0  # m/s: the crawl it moves off at (the autopilot creeps round a fountain at 0.7-1)
 UNFREEZE_S = 8.0  # s
+# s standing within UNFREEZE_DIST m of a junction with the light reader sure of a green light or none (``evaluate
+# --junction-wait``): once nothing says stop, the autopilot stood longer than this 2 times in 206 (150 episodes)
+JUNCTION_WAIT = 20.0
 STANDSTILL = 0.1  # m/s
 RELEASE_S = 5.0  # s
 STOP_LINE = 4.0  # m: at a stop sign, a stop counts below STOP_LINE_SPEED within this of the line (traffic.sim)
@@ -87,22 +90,32 @@ class Unfreeze:
     of no red, amber or stop sign and the junction (``dist``, m) over UNFREEZE_DIST m away, the stop
     output is overruled for UNFREEZE_S s or until the car is above STOP_DOMAIN, and the car crawls at
     UNFREEZE_GO or more meanwhile (``release`` > 0; the lane decision steers). Call every step;
-    ``reset()`` per episode; ``wait`` 0 = off."""
+    ``reset()`` per episode; ``wait`` 0 = off.
 
-    def __init__(self, dt: float = 0.1, wait: float = UNFREEZE_WAIT) -> None:
-        self.dt, self.wait = dt, wait
+    ``near_wait`` (s, 0 = off): the same nearer the junction, after that long at a standstill with the
+    reader sure of a green light or none all the while (JUNCTION_WAIT). d23 stood 2.4 m before the
+    line of a left turn on a green for 40 s until the episode ended (standard city 6 route 4), the
+    autopilot in its place creeping on; once the light is green or there is none, the autopilot
+    stands over JUNCTION_WAIT s within UNFREEZE_DIST m of a junction 2 times in 206."""
+
+    def __init__(self, dt: float = 0.1, wait: float = UNFREEZE_WAIT, near_wait: float = 0.0) -> None:
+        self.dt, self.wait, self.near_wait = dt, wait, near_wait
         self.reset()
 
     def reset(self) -> None:
         self.still = 0.0  # s at a standstill
+        self.still_go = 0.0  # s at a standstill with the reader sure of no red, amber or stop sign all the while
         self.release = 0.0  # s left during which the stop output is overruled
 
     def __call__(self, stop: bool, speed: float, p_wait: float, dist: float) -> bool:
         """Whether to stop, given the stop output's verdict, the speed, the reader's probability of a red,
         amber or stop sign ahead and the metres to the next junction."""
         self.still = self.still + self.dt if speed < STANDSTILL else 0.0
+        self.still_go = self.still_go + self.dt if speed < STANDSTILL and p_wait < 0.5 else 0.0
         self.release = 0.0 if speed >= STOP_DOMAIN else max(self.release - self.dt, 0.0)
-        if self.wait > 0.0 and stop and p_wait < 0.5 and dist > UNFREEZE_DIST and self.still >= self.wait - 1e-6:
+        far = self.wait > 0.0 and dist > UNFREEZE_DIST and self.still >= self.wait - 1e-6
+        near = self.near_wait > 0.0 and dist <= UNFREEZE_DIST and self.still_go >= self.near_wait - 1e-6
+        if stop and p_wait < 0.5 and (far or near):
             self.release = UNFREEZE_S
         return stop and self.release < 1e-6
 

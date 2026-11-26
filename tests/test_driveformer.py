@@ -552,7 +552,14 @@ def test_stuck_holds_drop_dead_ends_but_keep_waits_at_junctions():
 
 
 def test_unfreeze_creeps_on_mid_block_but_not_at_lights_or_junctions():
-    from metatraffic3d.driving.control import STOP_DOMAIN, UNFREEZE_DIST, UNFREEZE_S, UNFREEZE_WAIT, Unfreeze
+    from metatraffic3d.driving.control import (
+        JUNCTION_WAIT,
+        STOP_DOMAIN,
+        UNFREEZE_DIST,
+        UNFREEZE_S,
+        UNFREEZE_WAIT,
+        Unfreeze,
+    )
 
     rule = Unfreeze(0.1)
     steps = int(UNFREEZE_WAIT / 0.1)
@@ -571,3 +578,13 @@ def test_unfreeze_creeps_on_mid_block_but_not_at_lights_or_junctions():
         assert red(True, 0.0, 0.9, 80.0) and near(True, 0.0, 0.1, UNFREEZE_DIST - 1.0)
     off = Unfreeze(0.1, wait=0.0)
     assert all(off(True, 0.0, 0.1, 80.0) for _ in range(10 * steps))
+    # near_wait: nearer the junction, once the reader has been sure of green (or no light) that long
+    near = Unfreeze(0.1, near_wait=JUNCTION_WAIT)
+    for _ in range(int(30.0 / 0.1)):
+        assert near(True, 0.0, 0.9, 2.4)  # a red: waits as long as it lasts
+    go = int(JUNCTION_WAIT / 0.1)
+    assert all(near(True, 0.0, 0.1, 2.4) for _ in range(go - 1))  # green: the autopilot rarely stands longer
+    assert not near(True, 0.0, 0.1, 2.4) and near.release > 0
+    near.reset()
+    for k in range(go + 10):  # amber or red again on the way: the clock restarts
+        assert near(True, 0.0, 0.9 if k == go // 2 else 0.1, 2.4)
