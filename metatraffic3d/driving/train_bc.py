@@ -40,7 +40,9 @@
    hold band, and a regressed target spills over it and creeps across the line. A standstill of
    the autopilot's over ``STUCK_HOLD`` steps, far from a junction, is a flooded dead end it cannot
    leave (fountains are permanent, side streets have one lane), not a wait to copy: those steps
-   have no speed label (``stuck_holds``).
+   have no speed label and no lane label (``stuck_holds``); nor do the steps it stands still
+   wanting another lane (its path is there but it says stop: blocked, not a wait d22 could tell
+   from the camera; it learned 'stop and go right' and stood still at the start of 4 flood routes).
    ``--arch mlp`` trains the earlier concatenate-and-branch model (``policy.py``) on the same
    cache (spatially pooled features of the current frame) as a baseline.
 Validation is split by episode.
@@ -68,10 +70,11 @@ STUCK_DIST = 30.0  # m: ... this far from the next junction is a dead end, not a
 
 
 def stuck_holds(v: np.ndarray, target: np.ndarray, dist: np.ndarray) -> np.ndarray:
-    """Steps of an episode where the autopilot stands still (speed ``v`` and its target below the hold
-    band) for over ``STUCK_HOLD`` steps with the next junction (``dist``, m) over ``STUCK_DIST`` m away,
-    i.e. stuck: copying them taught d20 / d21 to stand still at the start of a route (3 flood routes)."""
-    hold = (v < HOLD_SPEED) & (np.nan_to_num(target, nan=1.0) < HOLD)
+    """Steps of an episode where the autopilot says stop (its target below the hold band, the car
+    below ``control.STOP_DOMAIN``: under DAgger the policy may creep meanwhile) for over ``STUCK_HOLD``
+    steps with the next junction (``dist``, m) over ``STUCK_DIST`` m away, i.e. stuck: copying them
+    taught d20 / d21 to stand still at the start of a route (3 flood routes)."""
+    hold = (v < STOP_DOMAIN) & (np.nan_to_num(target, nan=1.0) < HOLD)
     edges = np.diff(np.r_[0, hold.astype(np.int8), 0])
     out = np.zeros(len(v), bool)
     for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
@@ -137,14 +140,19 @@ class Demos:
             jct = z["ctl"].astype(np.int64) if "ctl" in z.files else np.full(n, -1, np.int64)  # -1: not recorded
             cmd = np.zeros((n, CMD_DIM), np.float32)  # recordings older than the route preview: zeros there
             cmd[:, : z["command"].shape[1]] = z["command"]
-            speed[stuck_holds(z["state"][:, 0] * 15.0, speed, cmd[:, N_CMD - 1] * 100.0)] = np.nan
+            v = z["state"][:, 0] * 15.0
+            stuck = stuck_holds(v, speed, cmd[:, N_CMD - 1] * 100.0)
             self.eps.append({"raw": cache_features(f, enc, cache_dir), "state": z["state"].astype(np.float32),
                              "command": cmd, "control": z["control"].astype(np.float32),
                              "gear": z["gear"].astype(np.int64), "speed": speed, "jct": jct})  # fmt: skip
             self.eps[-1]["route"] = z["command"].shape[1] > N_CMD
             # the lane decision the autopilot drove by (-1: not recorded; recordings before the path label)
             rec = "exp_route" in z.files and self.eps[-1]["route"]
-            self.eps[-1]["lane"] = lane_label(cmd, z["exp_route"]) if rec else np.full(n, -1, np.int64)
+            lane = lane_label(cmd, z["exp_route"]) if rec else np.full(n, -1, np.int64)
+            blocked = (v < HOLD_SPEED) & (np.nan_to_num(speed, nan=1.0) < HOLD) & (lane > 0)
+            speed[stuck | blocked] = np.nan
+            lane[stuck | blocked] = -1
+            self.eps[-1]["lane"] = lane
             self.eps[-1]["lane_rec"] = rec
             self.eps[-1]["focus"] = f in focus
             if detail and "colour" in z.files:  # lamp colours (recordings older than them: zeros)

@@ -515,3 +515,5 @@ def test_stuck_holds_drop_dead_ends_but_keep_waits_at_junctions():
     out = stuck_holds(v, target, dist)
     assert out[100:100 + STUCK_HOLD + 50].all()
     assert out.sum() == STUCK_HOLD + 50
+    v[300:310] = 1.2  # under DAgger the policy creeps a little while the autopilot still says stop
+    assert stuck_holds(v, target, dist).sum() == STUCK_HOLD + 50
