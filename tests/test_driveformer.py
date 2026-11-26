@@ -517,3 +517,25 @@ def test_stuck_holds_drop_dead_ends_but_keep_waits_at_junctions():
     assert out.sum() == STUCK_HOLD + 50
     v[300:310] = 1.2  # under DAgger the policy creeps a little while the autopilot still says stop
     assert stuck_holds(v, target, dist).sum() == STUCK_HOLD + 50
+
+
+def test_unfreeze_creeps_on_mid_block_but_not_at_lights_or_junctions():
+    from metatraffic3d.driving.control import STOP_DOMAIN, UNFREEZE_DIST, UNFREEZE_S, UNFREEZE_WAIT, Unfreeze
+
+    rule = Unfreeze(0.1)
+    steps = int(UNFREEZE_WAIT / 0.1)
+    assert all(rule(True, 0.0, 0.1, 80.0) for _ in range(steps - 1))  # stands still, nothing to wait for ...
+    assert not rule(True, 0.0, 0.1, 80.0) and rule.release > 0  # ... then the stop output is overruled
+    assert not any(rule(True, 0.8, 0.1, 80.0) for _ in range(int(UNFREEZE_S / 0.1) - 2))  # crawling on
+    assert rule(True, 0.8, 0.1, 80.0) or rule(True, 0.8, 0.1, 80.0)  # until the release runs out
+    rule.reset()
+    assert not rule(False, 0.0, 0.1, 80.0)  # never stops a car the stop output lets go
+    rule.reset()
+    rule(True, 0.0, 0.1, 80.0)
+    assert rule(True, STOP_DOMAIN, 0.1, 80.0) and rule.still == 0.0  # moving: the clock restarts
+    red = Unfreeze(0.1)  # at a red light (the reader sure of it), or near a junction: waits as long as needed
+    near = Unfreeze(0.1)
+    for _ in range(10 * steps):
+        assert red(True, 0.0, 0.9, 80.0) and near(True, 0.0, 0.1, UNFREEZE_DIST - 1.0)
+    off = Unfreeze(0.1, wait=0.0)
+    assert all(off(True, 0.0, 0.1, 80.0) for _ in range(10 * steps))

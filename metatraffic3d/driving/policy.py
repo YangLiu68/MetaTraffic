@@ -191,7 +191,8 @@ class PolicyRunner:
 
 
 def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap: float = 0.0,
-                hold: float | None = None, stop_sign_wait: float | None = None, road_rules: bool = True):
+                hold: float | None = None, stop_sign_wait: float | None = None, road_rules: bool = True,
+                unfreeze_wait: float | None = None):
     """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
 
     ``drive``: "speed" sets a speed target and leaves pedals and gear to cruise control
@@ -202,7 +203,9 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     autopilot's). Checkpoints trained with the stop output (``"stop_head"``) decide with it when
     slow or stopped (``control.STOP_DOMAIN``), and move off after ``stop_sign_wait`` s standing at a
     stop sign (default ``control.STOP_SIGN_WAIT``, 0 = off; ``control.StopSign``); with ``road_rules``
-    they also stop fully at stop signs and at the destination (``control.FullStop``; off: neither rule)."""
+    they also stop fully at stop signs and at the destination (``control.FullStop``) and creep on after
+    ``unfreeze_wait`` s standing still mid-block with no light or sign ahead (default
+    ``control.UNFREEZE_WAIT``, 0 = off; ``control.Unfreeze``); off: none of these rules."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
     from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer
@@ -219,7 +222,7 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
         target = (ck.get("target") or "speed") if speed else None  # (the first speed-mode checkpoints had no "target")
         return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target, turn_cap=turn_cap,
                                  hold=hold, stop_head=bool(ck.get("stop_head")), stop_sign_wait=stop_sign_wait,
-                                 road_rules=road_rules)
+                                 road_rules=road_rules, unfreeze_wait=unfreeze_wait)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)

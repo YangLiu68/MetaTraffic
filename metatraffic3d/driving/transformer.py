@@ -432,8 +432,9 @@ class TransformerRunner:
     def __init__(self, model, encoder: SpatialEncoder, pca: PCA | None = None, jpeg: bool = True,
                  one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0,
                  hold: float | None = None, stop_head: bool = False,
-                 stop_sign_wait: float | None = None, road_rules: bool = True) -> None:  # fmt: skip
-        from .control import HOLD, STOP_SIGN_WAIT, FullStop, SpeedDriver, StopSign
+                 stop_sign_wait: float | None = None, road_rules: bool = True,
+                 unfreeze_wait: float | None = None) -> None:  # fmt: skip
+        from .control import HOLD, STOP_SIGN_WAIT, UNFREEZE_WAIT, FullStop, SpeedDriver, StopSign, Unfreeze
 
         self.model = model.to(encoder.dev).eval()
         self.enc = encoder
@@ -447,6 +448,7 @@ class TransformerRunner:
         self.cruise = SpeedDriver(DT, self.hold)
         self.stop_sign = StopSign(DT, (STOP_SIGN_WAIT if stop_sign_wait is None else stop_sign_wait) * road_rules)
         self.full_stop = FullStop() if road_rules else None  # with the stop output: full stops at signs, arrival
+        self.unfreeze = Unfreeze(DT, (UNFREEZE_WAIT if unfreeze_wait is None else unfreeze_wait) * road_rules)
         self.reset()
 
     def reset(self) -> None:
@@ -457,6 +459,7 @@ class TransformerRunner:
         self.stop_sign.reset()
         if self.full_stop is not None:
             self.full_stop.reset()
+        self.unfreeze.reset()
         self.v_ref = 0.0
         self.lane_prev = 0  # the lane decision of the last step (models with lane_shift)
         self.prev_route = None
@@ -505,16 +508,21 @@ class TransformerRunner:
 
         ctl = mean[0].cpu().numpy().astype(np.float32)
         if self.speed:
-            from .control import HOLD_SPEED, POLICY_GO, STOP_DOMAIN
+            from .control import HOLD_SPEED, POLICY_GO, STOP_DOMAIN, UNFREEZE_GO
+            from .env import N_CMD
 
             v = float(obs["state"][0]) * 15.0
             self.v_ref = target_speed(float(self.model.last_speed[0]), v, self.speed)
             if self.stop_head:
-                sign = float(self.model.last_ctl[0].softmax(-1)[N_CONTROL - 1])  # the reader: a stop sign ahead
+                p_ctl = self.model.last_ctl[0].softmax(-1)
+                sign = float(p_ctl[N_CONTROL - 1])  # the reader: a stop sign ahead
                 stop = self.stop_sign(float(self.model.last_hold[0]) > 0.0, v, sign)
+                stop = self.unfreeze(stop, v, float(p_ctl[2:].sum()), float(obs["command"][N_CMD - 1]) * 100.0)
                 if v < STOP_DOMAIN:
                     if stop:
                         self.v_ref = 0.0
+                    elif self.unfreeze.release > 0.0:
+                        self.v_ref = max(self.v_ref, UNFREEZE_GO)
                     elif v < HOLD_SPEED:
                         self.v_ref = max(self.v_ref, POLICY_GO)
                 if self.full_stop is not None and self.full_stop(v, obs["command"], sign):

@@ -30,6 +30,10 @@ STOP_DOMAIN = 2.0  # m/s
 POLICY_GO = 0.5  # m/s
 POLICY_HOLD = 0.5  # m/s: a wider hold band, for policies without the yes/no output (evaluate --hold)
 STOP_SIGN_WAIT = 2.0  # s standing at a stop sign before a policy with the stop output moves off anyway
+UNFREEZE_WAIT = 5.0  # s standing still mid-block, no light or sign ahead, before a policy with the stop output creeps on
+UNFREEZE_DIST = 20.0  # m: mid-block = this far from the next junction (nearer, waits for cross traffic are real)
+UNFREEZE_GO = 1.0  # m/s: the crawl it moves off at (the autopilot creeps round a fountain at 0.7-1)
+UNFREEZE_S = 8.0  # s
 STANDSTILL = 0.1  # m/s
 RELEASE_S = 5.0  # s
 STOP_LINE = 4.0  # m: at a stop sign, a stop counts below STOP_LINE_SPEED within this of the line (traffic.sim)
@@ -68,6 +72,38 @@ class StopSign:
         self.release = 0.0 if speed >= STOP_DOMAIN else max(self.release - self.dt, 0.0)
         if self.wait > 0.0 and stop and p_sign > 0.5 and self.still >= self.wait - 1e-6:
             self.release = RELEASE_S
+        return stop and self.release < 1e-6
+
+
+class Unfreeze:
+    """Do not freeze: standing still mid-block with nothing to wait for, creep on.
+
+    In 150 autopilot episodes (speed_expert12/13, route_expert16, flood_expert19/21/22) the autopilot
+    never stood over UNFREEZE_WAIT s more than UNFREEZE_DIST m from a junction with no light or sign
+    ahead, except twice in flooded dead ends; there it creeps round a fountain (its fountain check is
+    off below 0.3 m/s). The stop output learned to stop near fountains but not to creep off again, and
+    d22 / d23 stood still for the rest of the route (flood city 6 route 2, city 2 routes 2 and 4), as
+    the robotaxi in the Oak St flood did. After ``wait`` s at a standstill with the light reader sure
+    of no red, amber or stop sign and the junction (``dist``, m) over UNFREEZE_DIST m away, the stop
+    output is overruled for UNFREEZE_S s or until the car is above STOP_DOMAIN, and the car crawls at
+    UNFREEZE_GO or more meanwhile (``release`` > 0; the lane decision steers). Call every step;
+    ``reset()`` per episode; ``wait`` 0 = off."""
+
+    def __init__(self, dt: float = 0.1, wait: float = UNFREEZE_WAIT) -> None:
+        self.dt, self.wait = dt, wait
+        self.reset()
+
+    def reset(self) -> None:
+        self.still = 0.0  # s at a standstill
+        self.release = 0.0  # s left during which the stop output is overruled
+
+    def __call__(self, stop: bool, speed: float, p_wait: float, dist: float) -> bool:
+        """Whether to stop, given the stop output's verdict, the speed, the reader's probability of a red,
+        amber or stop sign ahead and the metres to the next junction."""
+        self.still = self.still + self.dt if speed < STANDSTILL else 0.0
+        self.release = 0.0 if speed >= STOP_DOMAIN else max(self.release - self.dt, 0.0)
+        if self.wait > 0.0 and stop and p_wait < 0.5 and dist > UNFREEZE_DIST and self.still >= self.wait - 1e-6:
+            self.release = UNFREEZE_S
         return stop and self.release < 1e-6
 
 
