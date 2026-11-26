@@ -124,6 +124,7 @@ class DrivingEnv:
             "images": spaces.Box(0, 255, (len(self.cameras), h, w, 3), np.uint8),
             "state": spaces.Box(-np.inf, np.inf, (12,), np.float32),
             "command": spaces.Box(-np.inf, np.inf, (CMD_DIM,), np.float32),
+            "lanes": spaces.Box(0, 1, (2,), np.float32),
         })  # fmt: skip
 
     @property
@@ -460,7 +461,21 @@ class DrivingEnv:
         command[COMMANDS.index(cmd)] = 1.0
         command[N_CMD - 1] = min(dist / 100.0, 1.0)
         command[N_CMD:] = self.route_preview(st)
-        return {"images": np.stack([imgs[n] for n in self.cameras]), "state": state, "command": command}
+        return {"images": np.stack([imgs[n] for n in self.cameras]), "state": state, "command": command,
+                "lanes": self.lanes_beside()}
+
+    def lanes_beside(self) -> np.ndarray:
+        """(left, right): 1 where the street has a lane in the car's direction beside the one it drives
+        in, as a lane-level navigation map has it; 0 on single-lane streets, parking lanes, junctions."""
+        out = np.zeros(2, np.float32)
+        v, net = self.tracker.veh, self.sim.net
+        if v is None or v.removed or v.on != LANE:
+            return out
+        lane = net.lanes[v.elem]
+        if lane.index >= 0:
+            out[0] = float(lane.index + 1 < len(net.dedges[lane.dedge].drive))
+            out[1] = float(lane.index > 0)
+        return out
 
     def route_preview(self, st=None) -> np.ndarray:
         """The planned path ahead in the car's frame: (forward, left) / ROUTE_SCALE of the points

@@ -39,7 +39,8 @@ def test_driving_env_expert_drives(small_world, tmp_path):
     from metatraffic3d.driving.env import CMD_DIM, COMMANDS, N_CMD, ROUTE_AHEAD, ROUTE_SCALE
 
     assert obs["command"].shape == (CMD_DIM,)
-    turns, firsts, commands, routes = [], [], [], []
+    assert set(obs) == set(env.observation_space.spaces)
+    turns, firsts, commands, routes, beside = [], [], [], [], []
     for _ in range(300):
         code, dist = env.control_ahead()  # what the next junction asks for: a perception label
         assert 0 <= code < 5 and 0.0 <= dist <= 40.0
@@ -54,6 +55,7 @@ def test_driving_env_expert_drives(small_world, tmp_path):
         label = env.expert_action()
         assert label["route"].shape == (2 * len(ROUTE_AHEAD),)  # the path it steers by, as the preview
         commands.append(obs["command"])
+        beside.append(obs["lanes"])  # the map's lanes beside the car's: (left, right)
         routes.append(label["route"])
         obs, r, term, trunc, info = env.step(label)
         if term or trunc:
@@ -65,6 +67,15 @@ def test_driving_env_expert_drives(small_world, tmp_path):
 
     lane = lane_label(np.array(commands), np.array(routes))  # no water, no fountains: it keeps the preview's lane
     assert (lane >= 0).sum() > 50 and (lane > 0).sum() <= 0.1 * (lane >= 0).sum()
+    beside = np.array(beside)
+    assert set(np.unique(beside)) <= {0.0, 1.0} and all(beside[lane == k, k - 1].all() for k in (1, 2))
+    net = env.sim.net
+    for ln in net.lanes:  # drive lane index + 1 is the one to the left (lanes_beside)
+        drive = net.dedges[ln.dedge].drive
+        if ln.kind == "drive" and ln.index + 1 < len(drive):
+            x, y, h = ln.path.pose_at(ln.length / 2)
+            ox, oy = net.lanes[drive[ln.index + 1]].path.point_at(net.lanes[drive[ln.index + 1]].length / 2)
+            assert np.cos(h) * (oy - y) - np.sin(h) * (ox - x) > 1.0
     assert all((y > 3.0) if cmd == "left" else (y < -3.0) for cmd, y in turns)  # the preview bends with the turn
     ahead, side = np.median(firsts, axis=0)
     assert 3.5 < ahead < 5.5 and abs(side) < 0.5

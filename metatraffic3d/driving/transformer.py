@@ -194,7 +194,8 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.blind_wheel = blind_wheel
             self.route_steer = route_steer and route_dim > 0
             self.lane_shift = lane_shift and self.route_steer
-            self.lane_move = None  # set by TransformerRunner: lane_decision's ``move``
+            self.lane_move = None  # set by TransformerRunner: lane_decision's ``move`` ...
+            self.lane_beside = None  # ... and ``beside``
             if self.lane_shift:
                 self.lane_head = nn.Linear(d, 3)  # keep / one lane left / one lane right (logits)
                 nn.init.zeros_(self.lane_head.weight)  # a warm start keeps its lane until it learns
@@ -258,7 +259,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
                     self.last_lane = self.lane_head(qa)
                     if lane is None:
                         lane = lane_decision(self.last_lane, command[:, self.cmd_dim - 1] * 100.0, lane_prev,
-                                             self.lane_move)
+                                             self.lane_move, self.lane_beside)
                     self.last_lane_k = lane.clamp(min=0)
                     route, look = shift_route(route, self.last_lane_k)
                 base = route_pursuit(route, states[:, -1, 0] * 15.0, look)
@@ -308,15 +309,19 @@ def lane_label(command: np.ndarray, exp_route: np.ndarray) -> np.ndarray:
     return np.where(ok, k, -1).astype(np.int64)
 
 
-def lane_decision(logits, dist, prev=None, move=None):
+def lane_decision(logits, dist, prev=None, move=None, beside=None):
     """The lane to drive by from ``lane_head`` logits (B, 3): a move needs ``LANE_CONF`` (staying with the
     move it is making, ``prev``, ``LANE_KEEP_CONF``) and ``dist`` (B,) m to the next junction above
     ``LANE_MIN_DIST``; else 0, keep. ``move``: instead, move when P(left) + P(right) reaches it (half of it
-    to stay with the move it is making), to the likelier side; a decision that fires earlier."""
+    to stay with the move it is making), to the likelier side; a decision that fires earlier.
+    ``beside`` (B, 2): 1 where the map has a lane to the left / right (``DrivingEnv.lanes_beside``); a
+    side without one is never chosen."""
     torch, _ = _torch()
     p = logits.softmax(-1)
+    if beside is not None:
+        p = p * torch.cat([torch.ones_like(p[:, :1]), beside.to(p)], dim=1)
     if move is not None:
-        conf, k = 1.0 - p[:, 0], p[:, 1:].argmax(-1) + 1
+        conf, k = p[:, 1:].sum(-1), p[:, 1:].argmax(-1) + 1
         need = torch.full_like(conf, move)
         if prev is not None:
             need = torch.where(k == prev, torch.full_like(conf, move / 2), need)
@@ -442,11 +447,13 @@ class TransformerRunner:
                  one_pedal: bool = True, speed: str | None = None, turn_cap: float = 0.0,
                  hold: float | None = None, stop_head: bool = False,
                  stop_sign_wait: float | None = None, road_rules: bool = True,
-                 unfreeze_wait: float | None = None, lane_move: float | None = None) -> None:  # fmt: skip
+                 unfreeze_wait: float | None = None, lane_move: float | None = None,
+                 lane_map: bool = True) -> None:  # fmt: skip
         from .control import HOLD, STOP_SIGN_WAIT, UNFREEZE_WAIT, FullStop, SpeedDriver, StopSign, Unfreeze
 
         self.model = model.to(encoder.dev).eval()
         self.model.lane_move = lane_move  # models with lane_shift: see lane_decision
+        self.lane_map = lane_map  # never move to a side where the map has no lane (obs["lanes"])
         self.enc = encoder
         self.pca = pca
         self.jpeg = jpeg  # training frames were JPEG-compressed; match that at run time
@@ -505,6 +512,8 @@ class TransformerRunner:
         cm = torch.as_tensor(obs["command"][None], device=dev)
         det = torch.stack([self.details[i] for i in idx])[None] if self.model.detail_dim else None
         lane_prev = self._lane_prev(obs["command"], torch, dev) if getattr(self.model, "lane_shift", False) else None
+        beside = obs.get("lanes") if self.lane_map else None
+        self.model.lane_beside = None if beside is None else torch.as_tensor(beside[None], device=dev)
         with torch.no_grad():
             mean, gl, _, _ = self.model(img, torch.as_tensor(ages[None], dtype=torch.float32, device=dev), st, cm, det,
                                         lane_prev=lane_prev)

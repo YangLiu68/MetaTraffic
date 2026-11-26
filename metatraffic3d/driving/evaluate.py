@@ -95,6 +95,8 @@ def main(argv=None) -> None:
     ap.add_argument("--lane-move", type=float, default=None,
                     help="policies with the lane decision: move over a lane when P(left) + P(right) reaches this "
                          "(default: the likeliest lane at transformer.LANE_CONF)")  # fmt: skip
+    ap.add_argument("--no-lane-map", action="store_true",
+                    help="policies with the lane decision: may move to a side where the map has no lane")
     ap.add_argument("--no-road-rules", action="store_true",
                     help="policies with the stop output: no hand-written stop-sign and arrival stops (control.FullStop, "
                          "control.StopSign)")  # fmt: skip
@@ -106,7 +108,8 @@ def main(argv=None) -> None:
     from .policy import load_policy
 
     kw = dict(one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold, stop_sign_wait=a.stop_sign_wait,
-              road_rules=not a.no_road_rules, unfreeze_wait=a.unfreeze_wait, lane_move=a.lane_move)
+              road_rules=not a.no_road_rules, unfreeze_wait=a.unfreeze_wait, lane_move=a.lane_move,
+              lane_map=not a.no_lane_map)
     drivers = {d: ("expert" if d == "expert" else load_policy(d, **kw)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:

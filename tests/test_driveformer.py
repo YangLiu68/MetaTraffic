@@ -484,6 +484,10 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
     calm = torch.tensor([[1.0, 0.0, 0.0]])  # move 0.42: below 0.5, enough to stay with a move under way
     assert int(lane_decision(calm, far, move=0.5)[0]) == 0
     assert int(lane_decision(calm, far, torch.tensor([1]), move=0.5)[0]) == 1
+    no_left, no_right = torch.tensor([[0.0, 1.0]]), torch.tensor([[1.0, 0.0]])  # the map's lanes beside
+    assert int(lane_decision(sure, far, beside=no_left)[0]) == 0 and int(lane_decision(sure, far, beside=no_right)[0]) == 1
+    assert int(lane_decision(split, far, move=0.5, beside=no_left)[0]) == 0  # right alone: 0.25
+    assert int(lane_decision(split, far, move=0.2, beside=no_left)[0]) == 2
 
     torch.manual_seed(0)
     old = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True).eval()
