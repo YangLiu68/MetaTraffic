@@ -543,8 +543,9 @@ on the same probe), and a small light reader turns them into what the next junct
 * *Lane decision* (`train_bc --lane-shift`): keep the preview's lane or move one lane to the left
   or right, learned from the path the autopilot steered by; pure pursuit then follows the preview
   moved over a lane. It moves when the likelier side reaches 0.6, or with `evaluate --lane-move 0.3`
-  (the last row of the results) when left and right together reach 0.3, half that to stay with a
-  move under way; never within 15 m of a junction, and only to a side where the map has a lane.
+  (the last row of the results) when the sides the map has a lane on reach 0.3 together,
+  counted beside the lane the preview runs in, and only at 0.8 m/s or faster; a move under way goes
+  on while left and right together hold half that. Never within 15 m of a junction.
 * *Speed*: a target speed for the autopilot's cruise control and gearbox (`control.py`). Cloned
   pedals fail in closed loop: too little throttle on a slope, the same camera frame again, too
   little throttle again, and the car never moves. The target is learned as an acceleration
@@ -577,7 +578,8 @@ Evaluation always uses two cities that no training episode came from.
 | + full stops at stop signs and the destination | 60% | 80% | 74% |
 | + anti-lock brakes on the car (same weights) | 66% | 75% | 71% |
 | Lane decision, more rounds of DAgger and flood recordings (new weights) | 50% | 77% | 77% |
-| + crawl on after 5 s standing mid-block, move over sooner, only into lanes the map has | **64%** | **77%** | **77%** |
+| + crawl on after 5 s standing mid-block, move over sooner, only into lanes the map has | 64% | **77%** | **77%** |
+| + finish a move begun, start one only when moving | **67%** | **77%** | **77%** |
 
 Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
 the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
@@ -595,7 +597,7 @@ never on the standard routes (0.16) and 0.19 times in the rain (never); the auto
 did not move. The 5 and 3 points lost on the standard and rainy routes are within the spread
 between evaluations.
 
-The last two rows are a second checkpoint, trained with the lane decision. In the flood it had
+The last three rows are a second checkpoint, trained with the lane decision. In the flood it had
 learned to freeze, much like the robotaxi: on three of the ten flood routes it stopped early on,
 once 3 m short of a fountain, and stood there to the end of the episode, its stop output at +2 to
 +4 while the autopilot in its place would crawl on at 0.7 m/s. Part of that was copied: where a
@@ -609,27 +611,42 @@ a slow car back; the autopilot changes lanes from 35 m. Deciding as soon as left
 reach 0.3 took the car round that fountain (the route went from 13% to the destination), and in the
 other test city drove off the road within 40 m on four flood routes: standing at the start the
 decision is unsure, and it picked a side with no lane. The map now names the sides that have one
-(`obs["lanes"]`), and only those count. Like the full stops, these three are hand-written rules on
-top of the learned outputs. Per km the last row collides 0.17 times in the flood and never on the
-standard or rainy routes, and hits 0.8 fountains in the flood (1.0 for the first checkpoint). It
-runs fewer red lights on the standard routes (0.35 against 0.66) but rolls through more stop signs
-(0.7 against none), and it stands in the way of other cars longer (3.7-5.5 s per route against
-about 2 s).
+(`obs["lanes"]`), and only those count.
 
-**Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone):
-the autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure
-or deep water, and an L1 loss settles on the typical value, zero. Weighing those steps 5x
+That mask then broke moves off halfway. Moving left out of the rightmost lane, the decision splits
+as the car crosses the line (left 0.13, right 0.04 on one flood route); only the left counted
+towards staying with the move, under the 0.15 needed, so the car swerved back beside the fountain
+and stood there (32% of that route). A move under way now goes on while left and right together hold
+0.15 (that route: 100%). Letting the map pick the side outright did worse: after a move into the
+leftmost lane the decision still says "left" for a while, and the car went right instead, into deep
+water (flood 60%). So a move starts only towards a side with a lane, and only at 0.8 m/s or faster:
+the autopilot starts 1 of about 150 recorded moves below 1 m/s, and standing at the start of a route
+the decision is unsure. The map's lanes are counted beside the lane the preview runs in, since the
+decision's "left" and "right" are relative to it, and the preview runs one lane over where the next
+turn needs a move. None of this changed a standard or rainy route. Like the full stops, these are
+hand-written rules on top of the learned outputs. Per km the last row never collides (0.17 in the
+flood one row up) and hits 0.65 fountains in the flood (0.84 one row up, 1.0 for the first
+checkpoint), but runs 0.16 red lights there (none). On the standard routes it runs fewer red lights
+than the first checkpoint (0.35 against 0.66) but rolls through more stop signs (0.7 against none),
+and it stands in the way of other cars longer (3.7-5.7 s per route against about 2 s). One flood
+route did worse than one row up (41% to none): it is being traced.
+
+**Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone): the
+autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure or
+deep water, and an L1 loss settles on the typical value, zero. Weighing those steps 5x
 (`train_bc --focus`) made the correction beat pure pursuit on them (0.19 vs 0.26) without moving the
 route completion. In the flood the agent's steering with the autopilot's pedals completes 52%, the
-autopilot's steering with the agent's pedals 70%: the agent drives at a fountain where the
-autopilot changes lanes. Hence the lane decision, a choice rather than a correction, learned from
-the path the autopilot steered by, which recordings now keep (its head trains at 10x the rate of
-the rest of the model; at the same rate it learned nothing). It is still unsure: on held-out
-recordings it gives the left lane 0.40 on average where the autopilot moved left, and the right
-lane 0.12 where it moved right. Next, DAgger rounds with the last row driving the flood, so the
-data has the fountains it approaches too late. Two failures are not about water: an unprotected
-left turn taken at 5 m/s where the autopilot yields, and rolled stop signs. PPO fine-tuning
-(`driving/rl.py`) has so far made earlier checkpoints worse.
+autopilot's steering with the agent's pedals 70%: the agent drives at a fountain where the autopilot
+changes lanes. Hence the lane decision, a choice rather than a correction, learned from the path the
+autopilot steered by, which recordings now keep (its head trains at 10x the rate of the rest of the
+model; at the same rate it learned nothing). It is still unsure: on held-out recordings it gives the
+left lane 0.40 on average where the autopilot moved left, and the right lane 0.12 where it moved
+right. A DAgger round with the 64% row driving, four in five episodes flooded, gave the best flood
+score yet under those rules (67%) but cost 21 points on the standard routes: the stop output learned
+to hold at the line of a left turn, for two minutes once, where the autopilot creeps forward. Next,
+the same with fewer flooded episodes. Two failures are not about water: an unprotected left turn
+taken at 5 m/s where the autopilot yields, and rolled stop signs. PPO fine-tuning (`driving/rl.py`)
+has so far made earlier checkpoints worse.
 
 ```bash
 python -m metatraffic3d.driving.collect --driver expert --noise 0.3 --flood-share 0.5 --seeds 3 4 5 --out runs/data/demos
