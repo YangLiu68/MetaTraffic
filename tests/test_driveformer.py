@@ -492,6 +492,11 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
     assert int(lane_decision(split, far, move=0.5, beside=no_right)[0]) == 1
     assert int(lane_decision(split, far, move=0.5, beside=torch.zeros(1, 2))[0]) == 0
     assert int(lane_decision(calm, far, torch.tensor([2]), move=0.5, beside=no_left)[0]) == 2  # staying on: 0.42
+    slow, fast = torch.tensor([0.3]), torch.tensor([5.0])  # m/s: a move starts only once the car is moving
+    assert int(lane_decision(sure, far, move=0.5, speed=slow)[0]) == 0
+    assert int(lane_decision(sure, far, move=0.5, speed=fast)[0]) == 1
+    assert int(lane_decision(sure, far, torch.tensor([0]), move=0.5, speed=slow)[0]) == 0
+    assert int(lane_decision(sure, far, torch.tensor([1]), move=0.5, speed=slow)[0]) == 1  # one under way goes on
 
     torch.manual_seed(0)
     old = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True).eval()

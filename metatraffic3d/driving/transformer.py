@@ -54,6 +54,9 @@ LANE_NEAR = (1, 2, 3)  # preview points (5, 10, 15 m) where the autopilot's path
 LANE_MIN_DIST = 15.0  # m to the next junction: closer, the lanes end in turns and the paths are not comparable
 LANE_CONF = 0.6  # probability the decision needs to move over a lane ...
 LANE_KEEP_CONF = 0.4  # ... and to stay over once moving (TransformerRunner)
+# m/s a move with ``--lane-move`` needs to start: the autopilot starts 1 of its ~150 moves in the lane-labelled
+# recordings below 1 m/s (none in 0.6-1), and standing at the start of a route the lane head is unsure
+LANE_MIN_SPEED = 0.8
 
 
 def _torch():
@@ -259,7 +262,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
                     self.last_lane = self.lane_head(qa)
                     if lane is None:
                         lane = lane_decision(self.last_lane, command[:, self.cmd_dim - 1] * 100.0, lane_prev,
-                                             self.lane_move, self.lane_beside)
+                                             self.lane_move, self.lane_beside, states[:, -1, 0] * 15.0)
                     self.last_lane_k = lane.clamp(min=0)
                     route, look = shift_route(route, self.last_lane_k)
                 base = route_pursuit(route, states[:, -1, 0] * 15.0, look)
@@ -309,7 +312,7 @@ def lane_label(command: np.ndarray, exp_route: np.ndarray) -> np.ndarray:
     return np.where(ok, k, -1).astype(np.int64)
 
 
-def lane_decision(logits, dist, prev=None, move=None, beside=None):
+def lane_decision(logits, dist, prev=None, move=None, beside=None, speed=None):
     """The lane to drive by from ``lane_head`` logits (B, 3): a move needs ``LANE_CONF`` (staying with the
     move it is making, ``prev``, ``LANE_KEEP_CONF``) and ``dist`` (B,) m to the next junction above
     ``LANE_MIN_DIST``; else 0, keep. ``move``: instead, move when P(left) + P(right) reaches it (half of it
@@ -317,7 +320,8 @@ def lane_decision(logits, dist, prev=None, move=None, beside=None):
     ``beside`` (B, 2): 1 where the map has a lane to the left / right (``DrivingEnv.lanes_beside``); a
     side without one is never chosen. With ``move`` the model still decides whether to move (both
     sides count), the map where to: the likelier side it has (the autopilot it learned from only ever
-    moves into those, so a wish for a side that is not there means "out of this lane")."""
+    moves into those, so a wish for a side that is not there means "out of this lane"). ``speed`` (B,)
+    m/s: with ``move``, a move starts only at ``LANE_MIN_SPEED`` or faster (one under way goes on)."""
     torch, _ = _torch()
     p = logits.softmax(-1)
     side = torch.ones_like(p[:, 1:]) if beside is None else beside.to(p)
@@ -327,6 +331,9 @@ def lane_decision(logits, dist, prev=None, move=None, beside=None):
         need = torch.full_like(conf, move)
         if prev is not None:
             need = torch.where(k == prev, torch.full_like(conf, move / 2), need)
+        if speed is not None:
+            start = torch.ones_like(there) if prev is None else k != prev
+            need = torch.where(start & (speed < LANE_MIN_SPEED), torch.full_like(conf, 2.0), need)
         return torch.where(there & (conf >= need) & (dist > LANE_MIN_DIST), k, torch.zeros_like(k))
     p = p * torch.cat([torch.ones_like(p[:, :1]), side], dim=1)
     conf, k = p.max(-1)
