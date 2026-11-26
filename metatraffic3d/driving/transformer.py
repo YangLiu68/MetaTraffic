@@ -315,17 +315,20 @@ def lane_decision(logits, dist, prev=None, move=None, beside=None):
     ``LANE_MIN_DIST``; else 0, keep. ``move``: instead, move when P(left) + P(right) reaches it (half of it
     to stay with the move it is making), to the likelier side; a decision that fires earlier.
     ``beside`` (B, 2): 1 where the map has a lane to the left / right (``DrivingEnv.lanes_beside``); a
-    side without one is never chosen."""
+    side without one is never chosen. With ``move`` the model still decides whether to move (both
+    sides count), the map where to: the likelier side it has (the autopilot it learned from only ever
+    moves into those, so a wish for a side that is not there means "out of this lane")."""
     torch, _ = _torch()
     p = logits.softmax(-1)
-    if beside is not None:
-        p = p * torch.cat([torch.ones_like(p[:, :1]), beside.to(p)], dim=1)
+    side = torch.ones_like(p[:, 1:]) if beside is None else beside.to(p)
     if move is not None:
-        conf, k = p[:, 1:].sum(-1), p[:, 1:].argmax(-1) + 1
+        conf, k = p[:, 1:].sum(-1), (p[:, 1:] * side).argmax(-1) + 1
+        there = side.gather(1, (k - 1)[:, None])[:, 0] > 0
         need = torch.full_like(conf, move)
         if prev is not None:
             need = torch.where(k == prev, torch.full_like(conf, move / 2), need)
-        return torch.where((conf >= need) & (dist > LANE_MIN_DIST), k, torch.zeros_like(k))
+        return torch.where(there & (conf >= need) & (dist > LANE_MIN_DIST), k, torch.zeros_like(k))
+    p = p * torch.cat([torch.ones_like(p[:, :1]), side], dim=1)
     conf, k = p.max(-1)
     need = torch.full_like(conf, LANE_CONF)
     if prev is not None:
