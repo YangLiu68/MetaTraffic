@@ -97,6 +97,9 @@ def main(argv=None) -> None:
                          "(default: the likeliest lane at transformer.LANE_CONF)")  # fmt: skip
     ap.add_argument("--no-lane-map", action="store_true",
                     help="policies with the lane decision: may move to a side where the map has no lane")
+    ap.add_argument("--guide-look", action="store_true",
+                    help="policies with route steering: where the route preview runs in the next lane (a move the "
+                         "route needs), steer with the autopilot's lane-change look-ahead (transformer.guided_look)")
     ap.add_argument("--no-road-rules", action="store_true",
                     help="policies with the stop output: no hand-written stop-sign and arrival stops (control.FullStop, "
                          "control.StopSign)")  # fmt: skip
@@ -109,7 +112,7 @@ def main(argv=None) -> None:
 
     kw = dict(one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold, stop_sign_wait=a.stop_sign_wait,
               road_rules=not a.no_road_rules, unfreeze_wait=a.unfreeze_wait, lane_move=a.lane_move,
-              lane_map=not a.no_lane_map)
+              lane_map=not a.no_lane_map, guide_look=a.guide_look)
     drivers = {d: ("expert" if d == "expert" else load_policy(d, **kw)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:

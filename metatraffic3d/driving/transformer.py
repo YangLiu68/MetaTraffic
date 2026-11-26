@@ -57,6 +57,10 @@ LANE_KEEP_CONF = 0.4  # ... and to stay over once moving (TransformerRunner)
 # m/s a move with ``--lane-move`` needs to start: the autopilot starts 1 of its ~150 moves in the lane-labelled
 # recordings below 1 m/s (none in 0.6-1), and standing at the start of a route the lane head is unsure
 LANE_MIN_SPEED = 0.8
+# m to the side the route preview may start (2 m past the bumper) before it counts as running in the next lane (a
+# move the route needs, ``EgoTracker.guided_path``): in its own lane the car stays within about 0.3 m of the preview,
+# and turn paths are under 0.5 m off there
+GUIDE_OFFSET = 1.0
 
 
 def _torch():
@@ -199,6 +203,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.lane_shift = lane_shift and self.route_steer
             self.lane_move = None  # set by TransformerRunner: lane_decision's ``move`` ...
             self.lane_beside = None  # ... and ``beside``
+            self.guide_look = False  # set by TransformerRunner: see guided_look
             if self.lane_shift:
                 self.lane_head = nn.Linear(d, 3)  # keep / one lane left / one lane right (logits)
                 nn.init.zeros_(self.lane_head.weight)  # a warm start keeps its lane until it learns
@@ -265,6 +270,9 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
                                              self.lane_move, self.lane_beside, states[:, -1, 0] * 15.0)
                     self.last_lane_k = lane.clamp(min=0)
                     route, look = shift_route(route, self.last_lane_k)
+                if self.guide_look:
+                    g = guided_look(route)
+                    look = g if look is None else torch.maximum(look, g)
                 base = route_pursuit(route, states[:, -1, 0] * 15.0, look)
                 self.last_pursuit = base
                 steer = steer + torch.atanh(base.clamp(-0.995, 0.995))
@@ -364,6 +372,18 @@ def shift_route(route, k):
     out[:, 1::2] = out[:, 1::2] + (side * has * LANE_W / ROUTE_SCALE)[:, None]
     look = torch.where(side != 0, torch.full_like(side, CHANGE_LOOK), torch.zeros_like(side))
     return out, look
+
+
+def guided_look(route):
+    """The look-ahead the autopilot changes lanes with (``expert.CHANGE_LOOK``) where the route preview (B, 14)
+    starts more than ``GUIDE_OFFSET`` m to the side, else 0: the preview then runs in the next lane, a move the
+    route needs. The autopilot makes those moves with that look-ahead too; at a standstill the 5 m of
+    ``route_pursuit`` puts the wheel at full lock, and the slow car stalls in deep water."""
+    torch, _ = _torch()
+    from .env import ROUTE_SCALE
+    from .expert import CHANGE_LOOK
+
+    return ((route[:, 1] * ROUTE_SCALE).abs() > GUIDE_OFFSET).to(route.dtype) * CHANGE_LOOK
 
 
 def route_pursuit(route, speed, min_look=None):
@@ -466,11 +486,12 @@ class TransformerRunner:
                  hold: float | None = None, stop_head: bool = False,
                  stop_sign_wait: float | None = None, road_rules: bool = True,
                  unfreeze_wait: float | None = None, lane_move: float | None = None,
-                 lane_map: bool = True) -> None:  # fmt: skip
+                 lane_map: bool = True, guide_look: bool = False) -> None:  # fmt: skip
         from .control import HOLD, STOP_SIGN_WAIT, UNFREEZE_WAIT, FullStop, SpeedDriver, StopSign, Unfreeze
 
         self.model = model.to(encoder.dev).eval()
         self.model.lane_move = lane_move  # models with lane_shift: see lane_decision
+        self.model.guide_look = guide_look  # models with route_steer: see guided_look
         self.lane_map = lane_map  # never move to a side where the map has no lane (obs["lanes"])
         self.enc = encoder
         self.pca = pca
