@@ -106,13 +106,17 @@ def main(argv=None) -> None:
     ap.add_argument("--lane-move", type=float, default=None,
                     help="DAgger with a lane-decision policy: evaluate --lane-move (move over when P(left) + P(right) "
                          "reaches this)")  # fmt: skip
+    ap.add_argument("--guide-look", action="store_true", help="DAgger: the policy drives with evaluate --guide-look")
+    ap.add_argument("--junction-wait", type=float, default=0.0, help="DAgger: evaluate --junction-wait")
+    ap.add_argument("--map-side", type=float, default=None, help="DAgger: evaluate --map-side")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     policy = None
     if a.driver == "policy":
         from .policy import load_policy
 
-        policy = load_policy(a.checkpoint, lane_move=a.lane_move)
+        policy = load_policy(a.checkpoint, lane_move=a.lane_move, guide_look=a.guide_look,
+                             junction_wait=a.junction_wait, map_side=a.map_side)
     for map_seed in a.seeds:
         cfg = SimConfig()
         cfg.map.seed = map_seed
