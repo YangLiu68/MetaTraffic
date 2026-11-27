@@ -540,15 +540,17 @@ on the same probe), and a small light reader turns them into what the next junct
   (`EgoTracker.guided_path`). Steering outright, the policy turned half as far as the autopilot on
   bends (0.24 vs 0.49 of full lock in turns) and clipped parked cars; pure pursuit on the preview
   matches the autopilot's steering to 0.016 on held-out recordings. With `evaluate --guide-look`
-  (the last row of the results), where the preview runs in the next lane over (a move the route
+  (the last two rows of the results), where the preview runs in the next lane over (a move the route
   needs, `obs["guided"]`), pure pursuit looks at least 12 m ahead, as the autopilot does when it
   changes lanes.
 * *Lane decision* (`train_bc --lane-shift`): keep the preview's lane or move one lane to the left
   or right, learned from the path the autopilot steered by; pure pursuit then follows the preview
   moved over a lane. It moves when the likelier side reaches 0.6, or with `evaluate --lane-move 0.3`
-  (the last two rows of the results) when the sides the map has a lane on reach 0.3 together,
+  (the last three rows of the results) when the sides the map has a lane on reach 0.3 together,
   counted beside the lane the preview runs in, and only at 0.8 m/s or faster; a move under way goes
-  on while left and right together hold half that. Never within 15 m of a junction.
+  on while left and right together hold half that. Never within 15 m of a junction. With
+  `--map-side 5` (the last row), after 5 s without a move, a wish for a side with no lane counts
+  too, and the car moves to the side the map has.
 * *Speed*: a target speed for the autopilot's cruise control and gearbox (`control.py`). Cloned
   pedals fail in closed loop: too little throttle on a slope, the same camera frame again, too
   little throttle again, and the car never moves. The target is learned as an acceleration
@@ -559,7 +561,7 @@ on the same probe), and a small light reader turns them into what the next junct
   to a full stop at a stop sign (the light reader says "stop sign", the route command gives the
   distance to the line), then go; stop at the destination; after standing still for 5 s more than
   20 m from a junction, with no red, amber or stop sign read ahead, crawl on at 1 m/s or more for
-  8 s whatever the stop output says; with `evaluate --junction-wait 20` (the last row) the same
+  8 s whatever the stop output says; with `evaluate --junction-wait 20` (the last two rows) the same
   nearer the junction, after 20 s standing with the light reader sure of a green light or none all
   the while.
 
@@ -585,7 +587,8 @@ Evaluation always uses two cities that no training episode came from.
 | Lane decision, more rounds of DAgger and flood recordings (new weights) | 50% | 77% | 77% |
 | + crawl on after 5 s standing mid-block, move over sooner, only into lanes the map has | 64% | **77%** | **77%** |
 | + finish a move begun, start one only when moving | **67%** | 77% | **77%** |
-| + creep on after 20 s standing at a green, look further ahead on a lane change | **67%** | **79%** | **77%** |
+| + creep on after 20 s standing at a green, look further ahead on a lane change | 67% | **79%** | **77%** |
+| + after 5 s without a move, a wish for a side with no lane moves the car to the other side | **71%** | **79%** | **77%** |
 
 Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
 the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
@@ -603,7 +606,7 @@ never on the standard routes (0.16) and 0.19 times in the rain (never); the auto
 did not move. The 5 and 3 points lost on the standard and rainy routes are within the spread
 between evaluations.
 
-The last four rows are a second checkpoint, trained with the lane decision. In the flood it had
+The last five rows are a second checkpoint, trained with the lane decision. In the flood it had
 learned to freeze, much like the robotaxi: on three of the ten flood routes it stopped early on,
 once 3 m short of a fountain, and stood there to the end of the episode, its stop output at +2 to
 +4 while the autopilot in its place would crawl on at 0.7 m/s. Part of that was copied: where a
@@ -645,7 +648,7 @@ reached a later left turn on a green at another moment, did not wait where the a
 right of way) and collided with a car in the junction. With as many collisions and under a point
 gained, that rule is not in the table; unprotected left turns are the weak spot it exposed.
 
-The last row adds two more hand-written rules. On one standard route the car stopped 2.4 m before
+The second-to-last row adds two more hand-written rules. On one standard route the car stopped 2.4 m before
 the line of a left turn on a red; the light turned green and the stop output held for the remaining
 40 s of the episode, where the autopilot would creep on. Once the light is green or there is none,
 the autopilot stands more than 20 s within 20 m of a junction 2 times in 206 (150 episodes), so the
@@ -655,6 +658,18 @@ The longer look-ahead on a lane change (`--guide-look`) is there because at a cr
 look-ahead turned the wheel to full lock towards the next lane; it moved no route by more than 2
 points, but the flood route that scored nothing now also ends in a collision (0.17 per km in the
 flood, none one row up). Every other route of the three scenarios ended as one row up.
+
+The last row is one more hand-written rule. On a flood route the lane decision wished for the left
+lane (0.24, 13 m out) with a fountain dead ahead, where the map has a lane only on the right, and the
+car drove over the fountain at 4 m/s. Letting the map pick the side outright had taken that route
+from 53% to 71%, but right after a move into the outer lane the leftover wish sent the car straight
+back, into deep water on one route (flood 60%). So a wish for a side with no lane now counts only
+after 5 s without a move (`--map-side 5`). On that route the car starts moving right 13 m short of
+the fountain, still catches its spray in passing, and reaches 71% (the autopilot's score); another
+flood route went from 57% to 78%, one from 51% to 54%, one lost a point to a new fountain hit, and
+no standard or rainy route changed. Per km in the flood it hits 0.77 fountains (0.67 one row up, over
+more distance), collides 0.15 times (the same route as one row up) and blocks other cars 1.1 s per
+route (5.4 s).
 
 **Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone): the
 autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure or
