@@ -193,7 +193,7 @@ class PolicyRunner:
 def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap: float = 0.0,
                 hold: float | None = None, stop_sign_wait: float | None = None, road_rules: bool = True,
                 unfreeze_wait: float | None = None, lane_move: float | None = None, lane_map: bool = True,
-                guide_look: bool = False, junction_wait: float = 0.0):
+                guide_look: bool = False, junction_wait: float = 0.0, creep: bool = False):
     """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
 
     ``drive``: "speed" sets a speed target and leaves pedals and gear to cruise control
@@ -207,8 +207,8 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
     they also stop fully at stop signs and at the destination (``control.FullStop``) and creep on after
     ``unfreeze_wait`` s standing still mid-block with no light or sign ahead (default
     ``control.UNFREEZE_WAIT``, 0 = off; ``control.Unfreeze``), and nearer the junction after ``junction_wait`` s
-    with the light reader sure of a green light or none (0 = off, ``control.JUNCTION_WAIT``); off: none
-    of these rules. ``lane_move``
+    with the light reader sure of a green light or none (0 = off, ``control.JUNCTION_WAIT``); with ``creep``
+    inching on mid-block below ``control.CREEP`` counts as standing still; off: none of these rules. ``lane_move``
     (checkpoints with the lane decision): move over a lane when P(left) + P(right) reaches it
     (``transformer.lane_decision``; default: the likeliest lane at ``transformer.LANE_CONF``), with
     ``lane_map`` only to a side where the map has a lane (``DrivingEnv.lanes_beside``). ``guide_look``
@@ -231,7 +231,8 @@ def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap
         return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target, turn_cap=turn_cap,
                                  hold=hold, stop_head=bool(ck.get("stop_head")), stop_sign_wait=stop_sign_wait,
                                  road_rules=road_rules, unfreeze_wait=unfreeze_wait, lane_move=lane_move,
-                                 lane_map=lane_map, guide_look=guide_look, junction_wait=junction_wait)
+                                 lane_map=lane_map, guide_look=guide_look, junction_wait=junction_wait,
+                                 creep=creep)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)

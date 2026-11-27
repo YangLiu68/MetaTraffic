@@ -38,6 +38,11 @@ UNFREEZE_S = 8.0  # s
 # --junction-wait``): once nothing says stop, the autopilot stood longer than this 2 times in 206 (150 episodes)
 JUNCTION_WAIT = 20.0
 STANDSTILL = 0.1  # m/s
+# m/s (``evaluate --creep``): mid-block, time below this counts towards UNFREEZE_WAIT, not only time below STANDSTILL.
+# Near a fountain the autopilot's target flips between 0 and 0.8 m/s (its fountain check is off below 0.3 m/s) and it
+# inches on at 0.2-0.3 m/s (3 of its 150 episodes, 13-41 s); the stop output copied the flicker without the progress
+# and d23 inched 2 m in 27 s that way (flood city 2 route 1), too fast to count as standing still.
+CREEP = 0.5
 RELEASE_S = 5.0  # s
 STOP_LINE = 4.0  # m: at a stop sign, a stop counts below STOP_LINE_SPEED within this of the line (traffic.sim)
 STOP_LINE_SPEED = 0.3  # m/s
@@ -96,21 +101,25 @@ class Unfreeze:
     reader sure of a green light or none all the while (JUNCTION_WAIT). d23 stood 2.4 m before the
     line of a left turn on a green for 40 s until the episode ended (standard city 6 route 4), the
     autopilot in its place creeping on; once the light is green or there is none, the autopilot
-    stands over JUNCTION_WAIT s within UNFREEZE_DIST m of a junction 2 times in 206."""
+    stands over JUNCTION_WAIT s within UNFREEZE_DIST m of a junction 2 times in 206.
 
-    def __init__(self, dt: float = 0.1, wait: float = UNFREEZE_WAIT, near_wait: float = 0.0) -> None:
-        self.dt, self.wait, self.near_wait = dt, wait, near_wait
+    ``creep`` (m/s): mid-block, time below this speed counts as standing (STANDSTILL; CREEP also counts
+    inching on)."""
+
+    def __init__(self, dt: float = 0.1, wait: float = UNFREEZE_WAIT, near_wait: float = 0.0,
+                 creep: float = STANDSTILL) -> None:
+        self.dt, self.wait, self.near_wait, self.creep = dt, wait, near_wait, creep
         self.reset()
 
     def reset(self) -> None:
-        self.still = 0.0  # s at a standstill
+        self.still = 0.0  # s below ``creep`` (at a standstill by default)
         self.still_go = 0.0  # s at a standstill with the reader sure of no red, amber or stop sign all the while
         self.release = 0.0  # s left during which the stop output is overruled
 
     def __call__(self, stop: bool, speed: float, p_wait: float, dist: float) -> bool:
         """Whether to stop, given the stop output's verdict, the speed, the reader's probability of a red,
         amber or stop sign ahead and the metres to the next junction."""
-        self.still = self.still + self.dt if speed < STANDSTILL else 0.0
+        self.still = self.still + self.dt if speed < self.creep else 0.0
         self.still_go = self.still_go + self.dt if speed < STANDSTILL and p_wait < 0.5 else 0.0
         self.release = 0.0 if speed >= STOP_DOMAIN else max(self.release - self.dt, 0.0)
         far = self.wait > 0.0 and dist > UNFREEZE_DIST and self.still >= self.wait - 1e-6
