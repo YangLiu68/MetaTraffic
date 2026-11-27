@@ -107,6 +107,10 @@ def main(argv=None) -> None:
     ap.add_argument("--creep", action="store_true",
                     help="policies with the stop output: mid-block, inching on below control.CREEP m/s counts as "
                          "standing still towards control.UNFREEZE_WAIT")  # fmt: skip
+    ap.add_argument("--map-side", type=float, default=None,
+                    help="policies with the lane decision and --lane-move: after this many seconds without a move, a "
+                         "wish for a side without a lane counts towards a move to the other side "
+                         "(transformer.MAP_SIDE_REST is 5)")  # fmt: skip
     ap.add_argument("--no-road-rules", action="store_true",
                     help="policies with the stop output: no hand-written stop-sign and arrival stops (control.FullStop, "
                          "control.StopSign)")  # fmt: skip
@@ -120,7 +124,7 @@ def main(argv=None) -> None:
     kw = dict(one_pedal=not a.two_pedals, turn_cap=a.turn_cap, hold=a.hold, stop_sign_wait=a.stop_sign_wait,
               road_rules=not a.no_road_rules, unfreeze_wait=a.unfreeze_wait, lane_move=a.lane_move,
               lane_map=not a.no_lane_map, guide_look=a.guide_look, junction_wait=a.junction_wait,
-              creep=a.creep)
+              creep=a.creep, map_side=a.map_side)
     drivers = {d: ("expert" if d == "expert" else load_policy(d, **kw)) for d in a.drivers}
     results: dict[str, list] = {d: [] for d in drivers}
     for map_seed in a.seeds:

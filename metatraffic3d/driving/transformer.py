@@ -57,6 +57,11 @@ LANE_KEEP_CONF = 0.4  # ... and to stay over once moving (TransformerRunner)
 # m/s a move with ``--lane-move`` needs to start: the autopilot starts 1 of its ~150 moves in the lane-labelled
 # recordings below 1 m/s (none in 0.6-1), and standing at the start of a route the lane head is unsure
 LANE_MIN_SPEED = 0.8
+# s without a move (``evaluate --map-side``) before a wish for a side the map has no lane on counts towards a move to
+# the other side: flood 6:0 wished left (0.24) with a fountain dead ahead and only a lane on the right and drove over
+# it; letting the map pick the side outright (6aca0d9) took that route from 53% to 71%, but just after a move into the
+# outer lane the leftover wish sent the car straight back (2:0, into deep water, 0 s after the move ended)
+MAP_SIDE_REST = 5.0
 
 
 def _torch():
@@ -199,6 +204,7 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
             self.lane_shift = lane_shift and self.route_steer
             self.lane_move = None  # set by TransformerRunner: lane_decision's ``move`` ...
             self.lane_beside = None  # ... and ``beside``
+            self.lane_fresh = None  # ... and ``fresh``
             self.guide_look = None  # set by TransformerRunner: (B,) 1 where the preview is guided over a lane (obs["guided"])
             if self.lane_shift:
                 self.lane_head = nn.Linear(d, 3)  # keep / one lane left / one lane right (logits)
@@ -263,7 +269,8 @@ def make_driveformer(n_cams: int = 4, d: int = 256, layers: int = 4, heads: int 
                     self.last_lane = self.lane_head(qa)
                     if lane is None:
                         lane = lane_decision(self.last_lane, command[:, self.cmd_dim - 1] * 100.0, lane_prev,
-                                             self.lane_move, self.lane_beside, states[:, -1, 0] * 15.0)
+                                             self.lane_move, self.lane_beside, states[:, -1, 0] * 15.0,
+                                             self.lane_fresh)
                     self.last_lane_k = lane.clamp(min=0)
                     route, look = shift_route(route, self.last_lane_k)
                 if self.guide_look is not None:  # a move the route needs: the autopilot's lane-change look-ahead
@@ -316,7 +323,7 @@ def lane_label(command: np.ndarray, exp_route: np.ndarray) -> np.ndarray:
     return np.where(ok, k, -1).astype(np.int64)
 
 
-def lane_decision(logits, dist, prev=None, move=None, beside=None, speed=None):
+def lane_decision(logits, dist, prev=None, move=None, beside=None, speed=None, fresh=None):
     """The lane to drive by from ``lane_head`` logits (B, 3): a move needs ``LANE_CONF`` (staying with the
     move it is making, ``prev``, ``LANE_KEEP_CONF``) and ``dist`` (B,) m to the next junction above
     ``LANE_MIN_DIST``; else 0, keep. ``move``: instead, move when P(left) + P(right) reaches it (half of it
@@ -327,13 +334,16 @@ def lane_decision(logits, dist, prev=None, move=None, beside=None, speed=None):
     move into the outer lane, is no reason to go the other way), but a move under way goes on while
     P(left) + P(right) holds half the threshold (P(left) alone dipped below it on flood route 6:2 and the
     car swerved back beside a fountain). ``speed`` (B,) m/s: with ``move``, a move starts only at
-    ``LANE_MIN_SPEED`` or faster."""
+    ``LANE_MIN_SPEED`` or faster. ``fresh`` (B,) bool: with ``move`` and ``beside``, where no move has been
+    under way for a while (MAP_SIDE_REST), both sides count to start one, to the side the map has."""
     torch, _ = _torch()
     p = logits.softmax(-1)
     side = torch.ones_like(p[:, 1:]) if beside is None else beside.to(p)
     if move is not None:
         mine = p[:, 1:] * side  # the sides the map has
         conf, k = mine.sum(-1), mine.argmax(-1) + 1
+        if fresh is not None:  # rested: any wish to move counts, the map picks where
+            conf = torch.where(fresh.to(p.device).bool(), p[:, 1:].sum(-1), conf)
         need = torch.full_like(conf, move)
         start = torch.ones_like(conf, dtype=torch.bool)
         if prev is not None:
@@ -482,7 +492,7 @@ class TransformerRunner:
                  stop_sign_wait: float | None = None, road_rules: bool = True,
                  unfreeze_wait: float | None = None, lane_move: float | None = None,
                  lane_map: bool = True, guide_look: bool = False, junction_wait: float = 0.0,
-                 creep: bool = False) -> None:  # fmt: skip
+                 creep: bool = False, map_side: float | None = None) -> None:  # fmt: skip
         from .control import (
             CREEP,
             HOLD,
@@ -499,6 +509,7 @@ class TransformerRunner:
         self.model.lane_move = lane_move  # models with lane_shift: see lane_decision
         self.guide_look = guide_look  # models with route_steer: see guided_look
         self.lane_map = lane_map  # never move to a side where the map has no lane (obs["lanes"])
+        self.map_side = map_side  # s without a move after which any wish to move counts (lane_decision ``fresh``)
         self.enc = encoder
         self.pca = pca
         self.jpeg = jpeg  # training frames were JPEG-compressed; match that at run time
@@ -526,6 +537,7 @@ class TransformerRunner:
         self.v_ref = 0.0
         self.lane_prev = 0  # the lane decision of the last step (models with lane_shift)
         self.prev_route = None
+        self.rested = float("inf")  # s since a move was last under way
 
     def _lane_prev(self, command, torch, dev):
         """The move the car is making, for ``lane_decision``; none once the preview jumped toward it
@@ -560,6 +572,8 @@ class TransformerRunner:
         lane_prev = self._lane_prev(obs["command"], torch, dev) if getattr(self.model, "lane_shift", False) else None
         beside = obs.get("lanes") if self.lane_map else None
         self.model.lane_beside = None if beside is None else torch.as_tensor(beside[None], device=dev)
+        fresh = self.map_side is not None and beside is not None and self.rested >= self.map_side - 1e-6
+        self.model.lane_fresh = torch.tensor([fresh], device=dev) if self.map_side is not None else None
         guided = obs.get("guided") if self.guide_look else None
         self.model.guide_look = None if guided is None else torch.as_tensor(guided, device=dev).float().reshape(1)
         with torch.no_grad():
@@ -567,6 +581,7 @@ class TransformerRunner:
                                         lane_prev=lane_prev)
         if lane_prev is not None:
             self.lane_prev = int(self.model.last_lane_k[0])
+            self.rested = 0.0 if self.lane_prev else self.rested + DT
         keep = HIST * STRIDE + 1
         if len(self.frames) > keep:  # only the history window is needed
             drop = len(self.frames) - keep

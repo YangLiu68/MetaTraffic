@@ -510,6 +510,13 @@ def test_lane_decision_moves_pure_pursuit_over_a_lane():
     assert int(lane_decision(sure, far, move=0.5, speed=fast)[0]) == 1
     assert int(lane_decision(sure, far, torch.tensor([0]), move=0.5, speed=slow)[0]) == 0
     assert int(lane_decision(sure, far, torch.tensor([1]), move=0.5, speed=slow)[0]) == 1  # one under way goes on
+    # fresh (no move for a while): a wish for the missing side counts towards a move to the side the map has
+    yes, no = torch.tensor([True]), torch.tensor([False])
+    assert int(lane_decision(sure, far, torch.tensor([0]), move=0.5, beside=no_left, fresh=yes)[0]) == 2
+    assert int(lane_decision(sure, far, torch.tensor([0]), move=0.5, beside=no_left, fresh=no)[0]) == 0  # just moved
+    assert int(lane_decision(sure, far, torch.tensor([0]), move=0.5, beside=torch.zeros(1, 2), fresh=yes)[0]) == 0
+    assert int(lane_decision(sure, near, torch.tensor([0]), move=0.5, beside=no_left, fresh=yes)[0]) == 0
+    assert int(lane_decision(calm, far, torch.tensor([0]), move=0.5, beside=no_left, fresh=yes)[0]) == 0  # 0.42
 
     torch.manual_seed(0)
     old = make_driveformer(n_cams=2, feat_dim=16, route_dim=14, route_steer=True).eval()
