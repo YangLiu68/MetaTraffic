@@ -539,11 +539,14 @@ on the same probe), and a small light reader turns them into what the next junct
   path 2-40 m ahead, including the move to the lane the next turn needs
   (`EgoTracker.guided_path`). Steering outright, the policy turned half as far as the autopilot on
   bends (0.24 vs 0.49 of full lock in turns) and clipped parked cars; pure pursuit on the preview
-  matches the autopilot's steering to 0.016 on held-out recordings.
+  matches the autopilot's steering to 0.016 on held-out recordings. With `evaluate --guide-look`
+  (the last row of the results), where the preview runs in the next lane over (a move the route
+  needs, `obs["guided"]`), pure pursuit looks at least 12 m ahead, as the autopilot does when it
+  changes lanes.
 * *Lane decision* (`train_bc --lane-shift`): keep the preview's lane or move one lane to the left
   or right, learned from the path the autopilot steered by; pure pursuit then follows the preview
   moved over a lane. It moves when the likelier side reaches 0.6, or with `evaluate --lane-move 0.3`
-  (the last row of the results) when the sides the map has a lane on reach 0.3 together,
+  (the last two rows of the results) when the sides the map has a lane on reach 0.3 together,
   counted beside the lane the preview runs in, and only at 0.8 m/s or faster; a move under way goes
   on while left and right together hold half that. Never within 15 m of a junction.
 * *Speed*: a target speed for the autopilot's cruise control and gearbox (`control.py`). Cloned
@@ -556,7 +559,9 @@ on the same probe), and a small light reader turns them into what the next junct
   to a full stop at a stop sign (the light reader says "stop sign", the route command gives the
   distance to the line), then go; stop at the destination; after standing still for 5 s more than
   20 m from a junction, with no red, amber or stop sign read ahead, crawl on at 1 m/s or more for
-  8 s whatever the stop output says.
+  8 s whatever the stop output says; with `evaluate --junction-wait 20` (the last row) the same
+  nearer the junction, after 20 s standing with the light reader sure of a green light or none all
+  the while.
 
 **Training.** Behaviour cloning on autopilot demonstrations, then rounds of DAgger: the agent
 drives, the autopilot takes over for a few seconds at random (30% of the time), and every frame is
@@ -579,7 +584,8 @@ Evaluation always uses two cities that no training episode came from.
 | + anti-lock brakes on the car (same weights) | 66% | 75% | 71% |
 | Lane decision, more rounds of DAgger and flood recordings (new weights) | 50% | 77% | 77% |
 | + crawl on after 5 s standing mid-block, move over sooner, only into lanes the map has | 64% | **77%** | **77%** |
-| + finish a move begun, start one only when moving | **67%** | **77%** | **77%** |
+| + finish a move begun, start one only when moving | **67%** | 77% | **77%** |
+| + creep on after 20 s standing at a green, look further ahead on a lane change | **67%** | **79%** | **77%** |
 
 Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
 the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
@@ -597,7 +603,7 @@ never on the standard routes (0.16) and 0.19 times in the rain (never); the auto
 did not move. The 5 and 3 points lost on the standard and rainy routes are within the spread
 between evaluations.
 
-The last three rows are a second checkpoint, trained with the lane decision. In the flood it had
+The last four rows are a second checkpoint, trained with the lane decision. In the flood it had
 learned to freeze, much like the robotaxi: on three of the ten flood routes it stopped early on,
 once 3 m short of a fountain, and stood there to the end of the episode, its stop output at +2 to
 +4 while the autopilot in its place would crawl on at 0.7 m/s. Part of that was copied: where a
@@ -624,12 +630,28 @@ the autopilot starts 1 of about 150 recorded moves below 1 m/s, and standing at 
 the decision is unsure. The map's lanes are counted beside the lane the preview runs in, since the
 decision's "left" and "right" are relative to it, and the preview runs one lane over where the next
 turn needs a move. None of this changed a standard or rainy route. Like the full stops, these are
-hand-written rules on top of the learned outputs. Per km the last row never collides (0.17 in the
+hand-written rules on top of the learned outputs. Per km that row never collides (0.17 in the
 flood one row up) and hits 0.65 fountains in the flood (0.84 one row up, 1.0 for the first
 checkpoint), but runs 0.16 red lights there (none). On the standard routes it runs fewer red lights
 than the first checkpoint (0.35 against 0.66) but rolls through more stop signs (0.7 against none),
 and it stands in the way of other cars longer (3.7-5.7 s per route against about 2 s). One flood
-route did worse than one row up (41% to none): it is being traced.
+route did worse than one row up (41% to none). There the car stalls in deep water beside a fountain
+with its stop output flickering on and off: it inches 2 m in 27 s, too fast to count as standing
+still, then creeps through a red light. The autopilot's own target flickers there too (its fountain
+check is off below 0.3 m/s), but it inches on at 0.2-0.3 m/s. Counting inching below 0.5 m/s as
+standing (`evaluate --creep`) took that route to 41% without the red light, but another flood route
+went from 46% to a collision in deep water, so that rule is not in the table while it is traced.
+
+The last row adds two more hand-written rules. On one standard route the car stopped 2.4 m before
+the line of a left turn on a red; the light turned green and the stop output held for the remaining
+40 s of the episode, where the autopilot would creep on. Once the light is green or there is none,
+the autopilot stands more than 20 s within 20 m of a junction 2 times in 206 (150 episodes), so the
+agent now creeps on after 20 s standing there with the light reader sure of a green light or none
+(`control.Unfreeze`, `--junction-wait 20`): that route went from 18% to 40%, still losing the 20 s.
+The longer look-ahead on a lane change (`--guide-look`) is there because at a crawl the usual 5 m
+look-ahead turned the wheel to full lock towards the next lane; it moved no route by more than 2
+points, but the flood route that scored nothing now also ends in a collision (0.17 per km in the
+flood, none one row up). Every other route of the three scenarios ended as one row up.
 
 **Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone): the
 autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure or
