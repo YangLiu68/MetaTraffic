@@ -639,8 +639,11 @@ route did worse than one row up (41% to none). There the car stalls in deep wate
 with its stop output flickering on and off: it inches 2 m in 27 s, too fast to count as standing
 still, then creeps through a red light. The autopilot's own target flickers there too (its fountain
 check is off below 0.3 m/s), but it inches on at 0.2-0.3 m/s. Counting inching below 0.5 m/s as
-standing (`evaluate --creep`) took that route to 41% without the red light, but another flood route
-went from 46% to a collision in deep water, so that rule is not in the table while it is traced.
+standing (`evaluate --creep`) took that route to 41% without the red light (flood 68%, standard and
+rain unchanged), but another route went from 46% to a collision: moving off a little sooner, the car
+reached a later left turn on a green at another moment, did not wait where the autopilot would (no
+right of way) and collided with a car in the junction. With as many collisions and under a point
+gained, that rule is not in the table; unprotected left turns are the weak spot it exposed.
 
 The last row adds two more hand-written rules. On one standard route the car stopped 2.4 m before
 the line of a left turn on a red; the light turned green and the stop output held for the remaining
