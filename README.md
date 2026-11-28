@@ -683,8 +683,13 @@ model; at the same rate it learned nothing). It is still unsure: on held-out rec
 left lane 0.40 on average where the autopilot moved left, and the right lane 0.12 where it moved
 right. A DAgger round with the 64% row driving, four in five episodes flooded, gave the best flood
 score yet under those rules (67%) but cost 21 points on the standard routes: the stop output learned
-to hold at the line of a left turn, for two minutes once, where the autopilot creeps forward. Next,
-the same with fewer flooded episodes. Two failures are not about water: an unprotected left turn
+to hold at the line of a left turn, for two minutes once, where the autopilot creeps forward. A
+second round with the 71% row driving, two in five episodes flooded, scored 67% in the flood and 69%
+on the standard routes under the same rules (71% and 79% with the first checkpoint's weights). It ran
+red lights on two routes where those weights did not, and one flood route went from 78% to 17%,
+standing in the way of other cars for 20 s; its one gain was the flood route that ends in a collision
+(none to 68%, no collision). Neither round's weights are in the table: so far each DAgger round has
+traded some routes for others. Two failures are not about water: an unprotected left turn
 taken at 5 m/s where the autopilot yields, and rolled stop signs. PPO fine-tuning (`driving/rl.py`)
 has so far made earlier checkpoints worse.
 
