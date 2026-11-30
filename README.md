@@ -600,6 +600,9 @@ Evaluation always uses two cities that no training episode came from.
 | + creep on after 20 s standing at a green, look further ahead on a lane change | 67% | **79%** | **77%** |
 | + after 5 s without a move, a wish for a side with no lane moves the car to the other side | **71%** | **79%** | **77%** |
 
+The hand-written rules of the last four rows were worked out on traces of these same ten routes per
+scenario, and kept when they scored better on them, so those rows are on the optimistic side.
+
 Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
 the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
 showed the lane change a turn needs and before a junction entry without right of way kept its
@@ -609,7 +612,7 @@ rolled through from 1.3-2.6 to 0.2 per km, and the standard routes no longer end
 Per km that row still hits 1.1 fountains in the flood, runs 0.4-0.5 red lights and collides
 0.4 times in the flood, 0.2 times on the standard routes and never in the rain.
 
-The last row is the same weights once more, after the car got anti-lock brakes. Most flood
+The anti-lock row is the same weights once more, after the car got anti-lock brakes. Most flood
 collisions had been the agent braking hard on a wet road: the wheels locked and the car slid
 sideways into a parked car. With them it collides 0.16 times per km in the flood (0.38 before),
 never on the standard routes (0.16) and 0.19 times in the rain (never); the autopilot's numbers
