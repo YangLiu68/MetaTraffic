@@ -127,6 +127,16 @@ Full-length videos (MP4, from the [v0.3.0 release](https://github.com/YangLiu68/
 | [8-camera rig, rain](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.3.0/camera_rig_city7_hilly_rain.mp4) | 7, hilly, rain | 75 s | Autopilot, all eight cameras |
 | [8-camera rig, clear](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.3.0/camera_rig_city4_clear.mp4) | 4, clear | 60 s | Autopilot, all eight cameras |
 
+The flood scenario, driven by the trained agent (the 71% row in the [results](#the-camera-only-agent-driveformer),
+from the [v0.4.0-preview release](https://github.com/YangLiu68/MetaTraffic/releases/tag/v0.4.0-preview)). It
+touches a fountain in both recordings:
+
+| Video | City | Length | What happens |
+|---|---|---|---|
+| [Past the fountains](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_fountains_40s.mp4) | 6, flood | 40 s | 0:10 to 0:30 of the two recordings below |
+| [Flood, route 0](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_city6_route0_150s.mp4) | 6, flood | 150 s | Moves right late, catches the spray and is over the wading speed (0:15 to 0:19), speeds once later; 71% of the route when the time is up |
+| [Flood, route 2](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_city6_route2_129s.mp4) | 6, flood | 129 s | Passes a fountain by the kerb and clips its edge (0:15 to 0:17), then drives to the destination. In the evaluation this route had no fountain hit |
+
 ---
 
 ## Gallery
@@ -685,11 +695,12 @@ right. A DAgger round with the 64% row driving, four in five episodes flooded, g
 score yet under those rules (67%) but cost 21 points on the standard routes: the stop output learned
 to hold at the line of a left turn, for two minutes once, where the autopilot creeps forward. A
 second round with the 71% row driving, two in five episodes flooded, scored 67% in the flood and 69%
-on the standard routes under the same rules (71% and 79% with the first checkpoint's weights). It ran
-red lights on two routes where those weights did not, and one flood route went from 78% to 17%,
-standing in the way of other cars for 20 s; its one gain was the flood route that ends in a collision
-(none to 68%, no collision). Neither round's weights are in the table: so far each DAgger round has
-traded some routes for others. Two failures are not about water: an unprotected left turn
+on the standard routes under the same rules (71% and 79% for the 71% row; the rain was not measured).
+Two standard routes fell from 100% to 47% and from 99% to 50%, one flood route from 78% to 17%, standing
+in the way of other cars for 20 s, and it ran four red lights against three, two of them on routes
+where the 71% row ran none. It gained on two flood routes: the one that ends in a collision (none to
+68%, no collision, but into deep water) and one from 78% to 82%. Neither round's weights are in the
+table: so far each DAgger round has traded some routes for others. Two failures are not about water: an unprotected left turn
 taken at 5 m/s where the autopilot yields, and rolled stop signs. PPO fine-tuning (`driving/rl.py`)
 has so far made earlier checkpoints worse.
 
