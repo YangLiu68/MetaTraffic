@@ -54,6 +54,7 @@ reproducible from seeds, which makes held-out evaluation on unseen cities a one-
 - [World generation](#world-generation)
 - [Traffic, pedestrians and incidents](#traffic-pedestrians-and-incidents)
 - [The driving environment (`DrivingEnv`)](#the-driving-environment-drivingenv)
+- [The camera-only agent (DriveFormer)](#the-camera-only-agent-driveformer)
 - [The multi-agent taxi environment (`TaxiEnv`)](#the-multi-agent-taxi-environment-taxienv)
 - [Simulator backends](#simulator-backends)
 - [Scale and performance](#scale-and-performance)
@@ -72,9 +73,9 @@ reproducible from seeds, which makes held-out evaluation on unseen cities a one-
 |---|---|
 | **Seeded cities** | One seed fixes the whole city. A sampled *profile* gives every city its own character (terrain, water, district mix, traffic and pedestrian density, highway); any factor can be pinned. A typical city covers about 3.5 x 2.2 km with ~125 km of roads. |
 | **Lane-level road network** | 8-lane arterials with medians, turn bays and dual left-turn lanes; 4-lane side streets with kerb parking; ~3,000 driving lanes, ~7,600 junction turn paths with conflict sets and ~26,000 parking spots per city. |
-| **Junction control** | Fixed-time traffic lights (with yellow and all-red), two-way and all-way stops, signal outages. |
+| **Junction control** | Fixed-time traffic lights (with yellow and all-red), two-way and all-way stops, signal outages. As the US MUTCD asks, each signalled approach has a near-side head and (where the far corner has room, 95% of approaches) a far-side head across the junction, so a car waiting at the stop line still sees its own light; the flat lenses sit under visors, so a light shows its colour only to the approach it controls. |
 | **Microsimulation** | IDM car-following, an intersection manager, discretionary and mandatory lane changes, kerb parking, congestion-aware routing, 14 vehicle types, pedestrians who cross on zebras and sometimes jaywalk. |
-| **Incidents and weather** | Construction zones and closures, breakdowns, crashes, emergency vehicles, red-light runners, aggressive cut-ins, double parking; clear, overcast, dusk, night, rain (lower road friction) and fog. |
+| **Incidents and weather** | Construction zones and closures, breakdowns, crashes, emergency vehicles, red-light runners, aggressive cut-ins, double parking; clear, overcast, dusk, night, rain (lower road friction) and fog; in rain, flooded streets with deep lanes and manhole fountains. |
 | **Physical ego car** | MuJoCo multibody car with an engine torque curve, 5-speed gearbox and reverse, brakes, rate-limited Ackermann steering and four tyre contacts; it climbs and descends real terrain. |
 | **Sensors** | A Tesla-style rig of 8 cameras (main, wide, narrow, two pillars, two repeaters, rear); any subset at any resolution. |
 | **Rule monitor** | Collisions, red lights, stop signs, wrong way, off-road, speeding and route deviation, logged as timestamped events and used in the reward and the evaluation metrics. |
@@ -100,6 +101,13 @@ gear, the route command, route progress, the controls and the rule monitor.
     residential street.</sub></td>
   </tr>
   <tr>
+    <td><img src="docs/media/flood_fountains.gif" alt="Flooded street with manhole fountains"/></td>
+    <td><sub><b>Flooded street with manhole fountains</b> (the Oak Street scenario): the
+    autopilot sees low boils of foam ahead in the kerb lane, keeps to the shallow lane next to
+    the centre line and wades through at 13 km/h, pushing a bow wave. The HUD's last line shows
+    the water depth, the distance to the nearest fountain and the seconds spent blocking.</sub></td>
+  </tr>
+  <tr>
     <td colspan="2"><img src="docs/media/camera_rig_rain.gif" alt="Eight-camera rig in rain on a hilly city"/></td>
   </tr>
   <tr>
@@ -118,6 +126,16 @@ Full-length videos (MP4, from the [v0.3.0 release](https://github.com/YangLiu68/
 | [Full route, city 2](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.3.0/agent_city2_full_route_150s.mp4) | 2, clear | 150 s | Dense arterial traffic |
 | [8-camera rig, rain](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.3.0/camera_rig_city7_hilly_rain.mp4) | 7, hilly, rain | 75 s | Autopilot, all eight cameras |
 | [8-camera rig, clear](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.3.0/camera_rig_city4_clear.mp4) | 4, clear | 60 s | Autopilot, all eight cameras |
+
+The flood scenario, driven by the trained agent (the 71% row in the [results](#the-camera-only-agent-driveformer),
+from the [v0.4.0-preview release](https://github.com/YangLiu68/MetaTraffic/releases/tag/v0.4.0-preview)). It
+touches a fountain in both recordings:
+
+| Video | City | Length | What happens |
+|---|---|---|---|
+| [Past the fountains](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_fountains_40s.mp4) | 6, flood | 40 s | 0:10 to 0:30 of the two recordings below |
+| [Flood, route 0](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_city6_route0_150s.mp4) | 6, flood | 150 s | Moves right late, catches the spray and is over the wading speed (0:15 to 0:19), speeds once later; 71% of the route when the time is up |
+| [Flood, route 2](https://github.com/YangLiu68/MetaTraffic/releases/download/v0.4.0-preview/agent_flood_city6_route2_129s.mp4) | 6, flood | 129 s | Passes a fountain by the kerb and clips its edge (0:15 to 0:17), then drives to the destination. In the evaluation this route had no fountain hit |
 
 ---
 
@@ -270,7 +288,7 @@ A typical city (seed 4, as built by `python -m metatraffic3d build --seed 4`):
 | Graph | 702 junctions, 1,235 road segments |
 | Lanes | 2,994 driving lanes, 2,294 parking lanes, 7,625 junction turn paths |
 | Parking | 26,278 kerb spots |
-| Structures | 7 bridges, 710 signal heads, 4,597 street props |
+| Structures | 7 bridges, 1,371 signal heads (710 signalled approaches), 4,597 street props |
 | Build time | 5.6 s (9.0 s for a hilly city), single core |
 
 ---
@@ -301,6 +319,14 @@ physics.
   on a siren run (others pull aside; priority at junctions), signal outages (the junction
   becomes an all-way stop), hard braking, red-light runners, aggressive cut-ins and delivery
   double-parking.
+* **Floods** (rain only, `traffic/flood.py`): storm drains back up on multi-lane streets, low
+  ones first. Water stands over 28-60 m of every lane, deeper at the kerb than at the crown
+  (sometimes the other way round), and 1-3 lifted manholes throw up pulsing fountains. Lanes
+  deeper than 25 cm and the lane around each fountain are closed to traffic, every vehicle
+  (ambulances included) slows to wading speed (15 km/h) before the water and keeps it until its
+  rear is out, and at least one lane in each direction is always shallow and free of fountains
+  and works. Floods draw from their own random stream (layout and duration), so episodes keep
+  exactly the other incidents they had before floods existed.
 * **Weather and lighting**: clear, overcast, dusk, night (dim, street-lit), rain (road friction
   0.65) and fog; drivers keep longer gaps and slow down in bad conditions.
 
@@ -317,10 +343,13 @@ physics.
 | | |
 |---|---|
 | Body | 1.3 t chassis, four tyres with contact physics, rear-wheel drive |
+| Suspension | a spring and damper at each wheel (1.7 Hz, 10 cm of travel each way); a rigid car rests on three of its four wheels wherever the ground twists, and on the hilly test cities one tyre carried no load in 50-75% of the autopilot's steps (with springs: under 1%), so grip, braking and hill starts depended on which wheel it was |
 | Powertrain | engine torque curve peaking at 330 N m, 5-speed gearbox + reverse + neutral, final drive 3.9 |
 | Steering | Ackermann geometry, rate-limited |
 | Measured | 0-100 km/h in 10.7 s, 50-0 km/h in 10.6 m, slows on a 12% grade |
 | Timing | control at 10 Hz (`dt = 0.1 s`), physics at 500 Hz (50 substeps) |
+| Grip | road friction follows the weather (rain 0.65, fog 0.85, night 0.95), set on the tyres and the road together |
+| Traction control | a driven wheel spinning more than 0.5 m/s faster than the ground is braked, so a wheel that loses its load (a crest, a kerb) cannot spin the engine to the rev limiter and leave the car rolling back down a wet hill |
 
 ### Observation
 
@@ -328,7 +357,8 @@ physics.
 |---|---|---|
 | `images` | `(n_cams, H, W, 3)` uint8 | camera images; default 4 cameras (main, both pillars, rear) at 160x96 |
 | `state` | `(12,)` float32 | speed, engine rpm, gear one-hot (R, N, 1-5), steering angle, road pitch, gear-shift flag |
-| `command` | `(7,)` float32 | route command one-hot (follow, left, right, straight, U-turn, arrive) and the distance to the next junction |
+| `command` | `(21,)` float32 | route command one-hot (follow, left, right, straight, U-turn, arrive), the distance to the next junction, and the route preview: the planned path 2-40 m ahead in the car's frame, as a sat-nav draws it (7 points, including the move to the lane the next turn needs) |
+| `lanes` | `(2,)` float32 | 1 where the street has a lane in the car's direction to the left / right of its own, as a lane-level sat-nav knows it (`lanes_beside`) |
 
 The camera rig (`cameras.py`) mirrors a production layout; any subset can be selected with
 `cameras=(...)` and any resolution with `image_size=(W, H)`:
@@ -363,11 +393,16 @@ the car on slopes and modulate the brake itself.
 | Stop sign (no full stop) | -5 |
 | Wrong way / route deviation | -0.5 each |
 | Off-road / speeding | -0.3 / -0.05 per event |
+| Manhole fountain | -10 per contact |
+| Deep water (25 cm or more) | -3 per entry; -20 and the episode ends if the engine drowns (35 cm or more) |
+| Wading speed | above 18 km/h in standing water: -0.02 per step and m/s over 15 km/h |
+| Blocking | -1 per 5 s stopped without a reason (see below) |
 | Arrival | +10 |
 
 Each rule penalty is set above the time that breaking the rule saves (a full stop at a stop
-sign delays about 3 reward units of progress, waiting out a red light up to about 9 at
-`gamma = 0.99`), so ignoring the rules never pays.
+sign delays about 3 reward units of progress, waiting out a red light up to about 9, creeping
+through a flood instead of racing up to about 3 at `gamma = 0.99`; going around a fountain costs
+nothing), so ignoring the rules never pays.
 
 ### Episode structure
 
@@ -376,7 +411,7 @@ sign delays about 3 reward units of progress, waiting out a red light up to abou
 | Start | a random driving lane, with a gap check against parked and moving traffic |
 | Goal | a random kerb point 500-1,400 m away (configurable `route_m`), reached via the planned route |
 | Randomised per episode | route, traffic and pedestrian state (20 s warm-up), incidents, weather (clear 40%, overcast 15%, night 13%, dusk 12%, rain 12%, fog 8%) |
-| Terminated | arrival; collision with a vehicle, pedestrian or parked car; 2 s off the road |
+| Terminated | arrival; collision with a vehicle, pedestrian or parked car; 2 s off the road; drowned engine (`flooded`) |
 | Truncated | 60 s without moving; time limit (default 240 s) |
 
 ### Rule monitor
@@ -393,10 +428,74 @@ logs infractions as `{"kind", "t", ...}` events in `info["privileged"]["infracti
 | `off_road` | leaving the paved area, or more than 3 m from any lane |
 | `speeding` | more than 15% (+1 m/s) over the lane's speed limit |
 | `route_deviation` | ending up on a different road segment than the planned route |
+| `geyser` | the car's footprint within 1.5 m of a manhole fountain (once per contact) |
+| `deep_water` | driving into water 25 cm deep or more |
+| `water_speed` | more than 18 km/h in standing water |
+| `blocking` | stopped for more than 5 s with nothing in the way: in a flood with no car and no closure within 12 m ahead, or anywhere the traffic model would already be driving on (a green light, a granted turn, a free lane) |
 
 `info["privileged"]` also carries the autopilot's action for the current state, the remaining
-route length, the pose, speed, weather and time: useful for imitation labels, reward shaping
-or debugging, and never part of the observation.
+route length, the pose, speed, weather and time, the water depth under the car, the seconds
+spent blocking and the delay that blocking caused to cars queued behind it: useful for imitation labels,
+reward shaping or debugging, and never part of the observation.
+
+### Floods and manhole fountains
+
+In November 2026 a cloudburst flooded Oak Street in San Francisco; manholes turned into
+fountains, and a robotaxi stopped in the shallowest of the flooded lanes, the one everyone else
+needed, while traffic squeezed around it through deeper water. MetaTraffic turns that into a
+scenario an agent can learn from cameras alone:
+
+* **What the agent sees**: muddy standing water over the lanes (darker where it is deeper) with
+  silt and foam streaks drawn out along the street, low white boils of foam where manholes
+  erupt, bow waves pushed ahead of cars driving through the water, and the other cars slowing
+  down and changing lanes around the fountains.
+* **What happens to the car**: water drags on the tyres and, above the 15 cm ground clearance,
+  on the body (`F = 1/2 rho Cd A v^2` on the wetted frontal area) and lifts it (buoyancy
+  `rho g f A_footprint h_submerged`, `f = 0.65` because cars are not watertight: a foot of water
+  takes about half the weight off the tyres, and at ~40 cm the car floats, so grip goes with
+  depth); above 29 km/h in water the tyres aquaplane (grip falls to as little as 30%); a fountain
+  lifts the car with the jet's momentum flux and shoves it sideways; water at the air intake
+  (35 cm) kills the engine.
+* **How a fountain is modelled** (`Geyser` in `traffic/flood.py`): the surcharged sewer holds a
+  pressure head `H` above the street, so water leaves the manhole at `v0 = sqrt(2 g H)` and rises
+  about `H`. In a city cloudburst `H` is small: the Oak Street fountains boil 0.3-1 m out of the
+  water as wide churning mounds, not tall jets, so `H` is drawn from 0.3-1.2 m. The head breathes
+  every 2.5-4.5 s and jumps when air trapped in the pipe escapes (seeded surges), so a fountain is
+  30-160% of its nominal height from moment to moment. The force on a car over the manhole is
+  `rho A v0^2 = 2 rho g A H` (about 3 kN for a 0.75 m boil, a fifth of the car's weight).
+  Everything is a pure function of time, so replays and evaluation routes see exactly the same
+  water.
+* **How a fountain is drawn** (MuJoCo, `backends/mujoco/runtime.py`), checked frame by frame
+  against the Oak Street videos: a low mound of matte, speckled foam lumps over the manhole (2-3x
+  as wide as it is tall) whose centre rises and falls with the jet while the others churn on
+  their own beat; ragged white water around it and a plume carried downhill along the lane;
+  ripples running outward; the lifted lid rocking beside the hole; ballistic spray (each blob
+  slot relaunches every flight time at the exit speed of its launch moment with a hashed
+  elevation and azimuth, follows `z = vz t - g t^2 / 2`, breaks up and fades); and foam lumps
+  carried away on the surface, bobbing as they go. Foam is matte with a little emission (aerated
+  water scatters light; a smooth glossy white reads as cotton wool or soap bubbles). The water is
+  one tiling texture of silt and foam streaks along the lane, made periodic by filtering noise
+  with an anisotropic Gaussian in Fourier space, tinted per lane piece by depth. Fountains
+  farther than 35 m drop their spray, surface foam, ripples and lid (under a pixel at 160x96).
+  Measured on the test city: the flood adds about 5.5 ms to a 160x96 camera image (water 3.5 ms,
+  fountains 2 ms).
+* **What is rewarded**: going around fountains and through the shallowest lane at wading speed,
+  and not stopping where others need to pass (`blocking`, above).
+* **Teacher**: the autopilot weighs every lane of the street for closures (works, fountains,
+  deep water) and water depth over the next 30 m, about as far as the 160x96 cameras make a
+  fountain out. An earlier version looked 75 m ahead and changed lanes for fountains that were
+  one or two white pixels away; agents imitating it saw it change lanes for no visible reason,
+  learned to ignore it, drove straight on and stopped in front of the fountain (in 7 of 10
+  held-out flood routes), much like the robotaxi in the video. A teacher must act only on what
+  its camera-only student can see. It changes one lane at a time toward the best, spreading each change
+  over 15-20 m even when pulling away from a standstill (at the short look-ahead of a slow car
+  it would steer at nearly full lock and counter-steer at once; an agent imitating that copies
+  the lock, misses the counter-steer and turns off the road), takes its speed from the lane it
+  is moving into while changing, and keeps rolling at wading speed. The same logic lets it drive around road works instead of waiting behind them.
+* **Using it**: `DrivingEnv(..., flood_share=0.3)` makes 30% of episodes rainy with a flood on
+  the route (the episode starts on a street that floods, ahead of the car);
+  `reset(options={"flood": True})` forces one; `collect --flood-share`, `rl --flood-share`,
+  `evaluate --scenario flood` and `drive-demo --flood` expose the same switch.
 
 ### Autopilot, data collection and evaluation
 
@@ -413,10 +512,207 @@ or debugging, and never part of the observation.
   episode`), so any agent can be compared on identical routes. Metrics: arrival rate, route
   completion (1 - remaining / initial route length), distance, speed, and every infraction per
   kilometre. Reference on the standard protocol (cities 6 and 2, 5 routes each of 300-800 m,
-  150 s limit): the privileged autopilot completes 70% of the route on average with zero
-  collisions.
+  150 s limit): the privileged autopilot completes 82% of the route on average with zero
+  collisions. `--scenario flood` puts a flooded street on every route and adds fountain hits,
+  deep-water entries, drowned engines, seconds spent blocking and the delay caused to others;
+  on it the autopilot completes 83% of the route (3 of 10 routes to the end) with no collision,
+  fountain hit, deep-water entry or wading-speed violation and no blocking.
+  `--scenario rain` makes every route rainy without forcing a flood onto it, to separate what
+  the rain costs from what the water costs; the autopilot completes 79% there. Every route it
+  leaves unfinished runs out of time; none ends early in a mistake (all three measured at commit
+  7406127, sprung wheels and the 30 m look-ahead).
 * **Video** (`drive-demo`): renders the 8-camera mosaic with a chase view and HUD; with
   `--policy` it replays any evaluation route with an agent checkpoint instead of the autopilot.
+
+## The camera-only agent (DriveFormer)
+
+`driving/transformer.py`, trained by `driving/train_bc.py`, run by `driving/policy.load_policy`.
+It drives from the four 160x96 cameras, its own dashboard (speed, rpm, gear, wheel angle, slope)
+and the route as a sat-nav shows it, with which sides of its lane have another lane in its
+direction. It gets no lane graph of the junction, no other road users and no water or fountain
+positions: those it has to see.
+
+**Model.** Every camera frame goes once through a frozen ImageNet ResNet-18, whose 3x5 feature grid
+(compressed to 64 dimensions) keeps *where* things are. The last four frames of every camera, 0.2 s
+apart, become tokens with a Fourier embedding of their age, next to one state token per frame, one
+route token and three query tokens (the action now, the next second of actions, a value for RL). A
+traffic light 40 m away is a 2-pixel lamp that the ResNet features lose (a linear probe read red vs
+not red at chance, 57-63%), so each image token also carries the strongest red, green and amber of
+its 2x2 sub-cells, taken from the raw frame before JPEG blurs the lamp away (`colour_tokens`, 91%
+on the same probe), and a small light reader turns them into what the next junction asks for
+(nothing, green, yellow, red, stop sign).
+
+**How it drives.**
+
+* *Steering*: the autopilot's own pure pursuit on the route preview plus a learned correction,
+  `steer = tanh(atanh(pursuit) + correction)`. The preview (`env.route_preview`) is the planned
+  path 2-40 m ahead, including the move to the lane the next turn needs
+  (`EgoTracker.guided_path`). Steering outright, the policy turned half as far as the autopilot on
+  bends (0.24 vs 0.49 of full lock in turns) and clipped parked cars; pure pursuit on the preview
+  matches the autopilot's steering to 0.016 on held-out recordings. With `evaluate --guide-look`
+  (the last two rows of the results), where the preview runs in the next lane over (a move the route
+  needs, `obs["guided"]`), pure pursuit looks at least 12 m ahead, as the autopilot does when it
+  changes lanes.
+* *Lane decision* (`train_bc --lane-shift`): keep the preview's lane or move one lane to the left
+  or right, learned from the path the autopilot steered by; pure pursuit then follows the preview
+  moved over a lane. It moves when the likelier side reaches 0.6, or with `evaluate --lane-move 0.3`
+  (the last three rows of the results) when the sides the map has a lane on reach 0.3 together,
+  counted beside the lane the preview runs in, and only at 0.8 m/s or faster; a move under way goes
+  on while left and right together hold half that. Never within 15 m of a junction. With
+  `--map-side 5` (the last row), after 5 s without a move, a wish for a side with no lane counts
+  too, and the car moves to the side the map has.
+* *Speed*: a target speed for the autopilot's cruise control and gearbox (`control.py`). Cloned
+  pedals fail in closed loop: too little throttle on a slope, the same camera frame again, too
+  little throttle again, and the car never moves. The target is learned as an acceleration
+  (learned as a speed, it copied the speedometer). Below 2 m/s a yes/no output decides between
+  holding and moving off; a regressed target lands within its error of the 0.2 m/s hold band, and
+  it crept over stop lines.
+* *Rules on top of the outputs* (`control.StopSign`, `control.FullStop`, `control.Unfreeze`): come
+  to a full stop at a stop sign (the light reader says "stop sign", the route command gives the
+  distance to the line), then go; stop at the destination; after standing still for 5 s more than
+  20 m from a junction, with no red, amber or stop sign read ahead, crawl on at 1 m/s or more for
+  8 s whatever the stop output says; with `evaluate --junction-wait 20` (the last two rows) the same
+  nearer the junction, after 20 s standing with the light reader sure of a green light or none all
+  the while.
+
+**Training.** Behaviour cloning on autopilot demonstrations, then rounds of DAgger: the agent
+drives, the autopilot takes over for a few seconds at random (30% of the time), and every frame is
+labelled with what the autopilot would do there; half of the episodes are flooded. Against the
+copycat problem of cloning from histories it up-weights the rare decisions (gear changes,
+braking, pulling away), hides the past states of half the samples (ChauffeurNet's past motion
+dropout) and hides the steering-wheel angle (the policy copied it instead of reading the road).
+Evaluation always uses two cities that no training episode came from.
+
+**Results** (`evaluate`, 10 held-out routes per scenario; route completion, which varies by about
+8 points from one set of routes to another):
+
+| Agent | Flood | Standard | Rain |
+|---|---|---|---|
+| Autopilot (privileged: lanes, traffic, fountain positions) | 83% | 82% | 79% |
+| DriveFormer, learned steering and target speed, light reader | 30% | 24% | 27% |
+| + the route preview as an input | 32% | 26% | 37% |
+| + route steering (pure pursuit + correction) | 59% | 51% | 58% |
+| + full stops at stop signs and the destination | 60% | 80% | 74% |
+| + anti-lock brakes on the car (same weights) | 66% | 75% | 71% |
+| Lane decision, more rounds of DAgger and flood recordings (new weights) | 50% | 77% | 77% |
+| + crawl on after 5 s standing mid-block, move over sooner, only into lanes the map has | 64% | **77%** | **77%** |
+| + finish a move begun, start one only when moving | **67%** | 77% | **77%** |
+| + creep on after 20 s standing at a green, look further ahead on a lane change | 67% | **79%** | **77%** |
+| + after 5 s without a move, a wish for a side with no lane moves the car to the other side | **71%** | **79%** | **77%** |
+
+The hand-written rules of the last four rows were worked out on traces of these same ten routes per
+scenario, and kept when they scored better on them, so those rows are on the optimistic side.
+
+Route steering keeps the car on the road (0 per km in all three scenarios, against 1.8 per km in
+the flood without it). The same weights scored 22% and 25% (flood, standard) before the preview
+showed the lane change a turn needs and before a junction entry without right of way kept its
+planned turn (it was matched to the best-fitting turn path, the wrong one 31% of the time, and the
+route then followed the wrong turn). The full-stop rule (same weights again) cuts the stop signs
+rolled through from 1.3-2.6 to 0.2 per km, and the standard routes no longer end waiting at one.
+Per km that row still hits 1.1 fountains in the flood, runs 0.4-0.5 red lights and collides
+0.4 times in the flood, 0.2 times on the standard routes and never in the rain.
+
+The anti-lock row is the same weights once more, after the car got anti-lock brakes. Most flood
+collisions had been the agent braking hard on a wet road: the wheels locked and the car slid
+sideways into a parked car. With them it collides 0.16 times per km in the flood (0.38 before),
+never on the standard routes (0.16) and 0.19 times in the rain (never); the autopilot's numbers
+did not move. The 5 and 3 points lost on the standard and rainy routes are within the spread
+between evaluations.
+
+The last five rows are a second checkpoint, trained with the lane decision. In the flood it had
+learned to freeze, much like the robotaxi: on three of the ten flood routes it stopped early on,
+once 3 m short of a fountain, and stood there to the end of the episode, its stop output at +2 to
++4 while the autopilot in its place would crawl on at 0.7 m/s. Part of that was copied: where a
+fountain closes the only lane of a flooded street the autopilot waits to the end of the episode,
+and those standstills are no longer training labels. The autopilot otherwise never stands for more
+than 6 s mid-block with no light or sign ahead (150 recorded episodes), so a rule now does the same
+for the agent (`control.Unfreeze`, flood 50% to 57%). The first checkpoint never froze, and the
+rule changes none of its routes. The lane decision itself came late. With a fountain dead ahead it
+gave the left lane 0.26 at 26 m and decided only 4-6 m short of it, where the geyser already pushes
+a slow car back; the autopilot changes lanes from 35 m. Deciding as soon as left and right together
+reach 0.3 took the car round that fountain (the route went from 13% to the destination), and in the
+other test city drove off the road within 40 m on four flood routes: standing at the start the
+decision is unsure, and it picked a side with no lane. The map now names the sides that have one
+(`obs["lanes"]`), and only those count.
+
+That mask then broke moves off halfway. Moving left out of the rightmost lane, the decision splits
+as the car crosses the line (left 0.13, right 0.04 on one flood route); only the left counted
+towards staying with the move, under the 0.15 needed, so the car swerved back beside the fountain
+and stood there (32% of that route). A move under way now goes on while left and right together hold
+0.15 (that route: 100%). Letting the map pick the side outright did worse: after a move into the
+leftmost lane the decision still says "left" for a while, and the car went right instead, into deep
+water (flood 60%). So a move starts only towards a side with a lane, and only at 0.8 m/s or faster:
+the autopilot starts 1 of about 150 recorded moves below 1 m/s, and standing at the start of a route
+the decision is unsure. The map's lanes are counted beside the lane the preview runs in, since the
+decision's "left" and "right" are relative to it, and the preview runs one lane over where the next
+turn needs a move. None of this changed a standard or rainy route. Like the full stops, these are
+hand-written rules on top of the learned outputs. Per km that row never collides (0.17 in the
+flood one row up) and hits 0.65 fountains in the flood (0.84 one row up, 1.0 for the first
+checkpoint), but runs 0.16 red lights there (none). On the standard routes it runs fewer red lights
+than the first checkpoint (0.35 against 0.66) but rolls through more stop signs (0.7 against none),
+and it stands in the way of other cars longer (3.7-5.7 s per route against about 2 s). One flood
+route did worse than one row up (41% to none). There the car stalls in deep water beside a fountain
+with its stop output flickering on and off: it inches 2 m in 27 s, too fast to count as standing
+still, then creeps through a red light. The autopilot's own target flickers there too (its fountain
+check is off below 0.3 m/s), but it inches on at 0.2-0.3 m/s. Counting inching below 0.5 m/s as
+standing (`evaluate --creep`) took that route to 41% without the red light (flood 68%, standard and
+rain unchanged), but another route went from 46% to a collision: moving off a little sooner, the car
+reached a later left turn on a green at another moment, did not wait where the autopilot would (no
+right of way) and collided with a car in the junction. With as many collisions and under a point
+gained, that rule is not in the table; unprotected left turns are the weak spot it exposed.
+
+The second-to-last row adds two more hand-written rules. On one standard route the car stopped 2.4 m before
+the line of a left turn on a red; the light turned green and the stop output held for the remaining
+40 s of the episode, where the autopilot would creep on. Once the light is green or there is none,
+the autopilot stands more than 20 s within 20 m of a junction 2 times in 206 (150 episodes), so the
+agent now creeps on after 20 s standing there with the light reader sure of a green light or none
+(`control.Unfreeze`, `--junction-wait 20`): that route went from 18% to 40%, still losing the 20 s.
+The longer look-ahead on a lane change (`--guide-look`) is there because at a crawl the usual 5 m
+look-ahead turned the wheel to full lock towards the next lane; it moved no route by more than 2
+points, but the flood route that scored nothing now also ends in a collision (0.17 per km in the
+flood, none one row up). Every other route of the three scenarios ended as one row up.
+
+The last row is one more hand-written rule. On a flood route the lane decision wished for the left
+lane (0.24, 13 m out) with a fountain dead ahead, where the map has a lane only on the right, and the
+car drove over the fountain at 4 m/s. Letting the map pick the side outright had taken that route
+from 53% to 71%, but right after a move into the outer lane the leftover wish sent the car straight
+back, into deep water on one route (flood 60%). So a wish for a side with no lane now counts only
+after 5 s without a move (`--map-side 5`). On that route the car starts moving right 13 m short of
+the fountain, still catches its spray in passing, and reaches 71% (the autopilot's score); another
+flood route went from 57% to 78%, one from 51% to 54%, one lost a point to a new fountain hit, and
+no standard or rainy route changed. Per km in the flood it hits 0.77 fountains (0.67 one row up, over
+more distance), collides 0.15 times (the same route as one row up) and blocks other cars 1.1 s per
+route (5.4 s).
+
+**Next.** The learned correction stays close to zero (0.0278 vs 0.0277 for pure pursuit alone): the
+autopilot leaves the preview on a few per cent of the steps, to go round a fountain, a closure or
+deep water, and an L1 loss settles on the typical value, zero. Weighing those steps 5x
+(`train_bc --focus`) made the correction beat pure pursuit on them (0.19 vs 0.26) without moving the
+route completion. In the flood the agent's steering with the autopilot's pedals completes 52%, the
+autopilot's steering with the agent's pedals 70%: the agent drives at a fountain where the autopilot
+changes lanes. Hence the lane decision, a choice rather than a correction, learned from the path the
+autopilot steered by, which recordings now keep (its head trains at 10x the rate of the rest of the
+model; at the same rate it learned nothing). It is still unsure: on held-out recordings it gives the
+left lane 0.40 on average where the autopilot moved left, and the right lane 0.12 where it moved
+right. A DAgger round with the 64% row driving, four in five episodes flooded, gave the best flood
+score yet under those rules (67%) but cost 21 points on the standard routes: the stop output learned
+to hold at the line of a left turn, for two minutes once, where the autopilot creeps forward. A
+second round with the 71% row driving, two in five episodes flooded, scored 67% in the flood and 69%
+on the standard routes under the same rules (71% and 79% for the 71% row; the rain was not measured).
+Two standard routes fell from 100% to 47% and from 99% to 50%, one flood route from 78% to 17%, standing
+in the way of other cars for 20 s, and it ran four red lights against three, two of them on routes
+where the 71% row ran none. It gained on two flood routes: the one that ends in a collision (none to
+68%, no collision, but into deep water) and one from 78% to 82%. Neither round's weights are in the
+table: so far each DAgger round has traded some routes for others. Two failures are not about water: an unprotected left turn
+taken at 5 m/s where the autopilot yields, and rolled stop signs. PPO fine-tuning (`driving/rl.py`)
+has so far made earlier checkpoints worse.
+
+```bash
+python -m metatraffic3d.driving.collect --driver expert --noise 0.3 --flood-share 0.5 --seeds 3 4 5 --out runs/data/demos
+python -m metatraffic3d.driving.train_bc --data runs/data/demos --arch transformer --detail --route-steer --out runs/bc
+python -m metatraffic3d.driving.collect --driver policy --checkpoint runs/bc/policy.pt --beta 0.3 --flood-share 0.5 --out runs/data/dagger1
+python -m metatraffic3d evaluate --drivers expert runs/bc/policy.pt --seeds 6 2 --episodes 5 --scenario flood
+```
 
 ---
 
@@ -518,9 +814,9 @@ parallel.
 python -m metatraffic3d build      --seed N [--terrain flat|rolling|hilly|steep] [--png map.png]
 python -m metatraffic3d mjcf       --seed N --out DIR                 # MuJoCo scene (open with mujoco.viewer)
 python -m metatraffic3d usd        --seed N --out city.usd            # Isaac Sim stage
-python -m metatraffic3d drive-demo --seed N --weather W --seconds S --out demo.mp4 [--policy CKPT --episode E]
-python -m metatraffic3d collect    --seeds 4 7 9 --episodes 10 --noise 0.3 --out data/demos
-python -m metatraffic3d evaluate   --drivers expert [CKPT ...] --seeds 6 2 --episodes 5
+python -m metatraffic3d drive-demo --seed N --weather W --seconds S --out demo.mp4 [--policy CKPT --episode E] [--flood]
+python -m metatraffic3d collect    --seeds 4 7 9 --episodes 10 --noise 0.3 --out data/demos [--flood-share 0.3]
+python -m metatraffic3d evaluate   --drivers expert [CKPT ...] --seeds 6 2 --episodes 5 [--scenario flood]
 python -m metatraffic3d eval-taxi                                     # taxi baselines on held-out demand seeds
 python -m metatraffic3d assets fetch | credits                        # Poly Pizza models
 python -m mapgen --seed 7 -o map.svg --png map.png                    # 2D road map only
@@ -577,6 +873,8 @@ experiments can share cities.
 
 * **Rendering realism.** MuJoCo renders with simple lighting and flat colours; sim-to-real
   transfer would need domain randomisation or the Isaac Sim (RTX) backend.
+* **Floods in Isaac Sim.** Water and fountains are drawn in MuJoCo only; the Isaac runner keeps
+  floods off so no invisible lanes close.
 * **Isaac Sim runtime.** The USD export is tested; the Isaac runner script has not been run
   on an NVIDIA machine yet.
 * **Traffic model.** The microsimulation is lane-based: vehicles do not overtake through the

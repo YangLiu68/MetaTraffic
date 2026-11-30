@@ -20,6 +20,8 @@ from shapely import STRtree
 from ..geometry import wrap_angle
 from ..traffic.sim import CONN, LANE, TrafficSim, Vehicle
 
+ENTRY_MARGIN = 1.5  # m: how much better another turn path must fit for an unplanned entry to leave the plan
+
 
 @dataclass
 class Infractions:
@@ -201,6 +203,26 @@ class EgoTracker:
                 best, best_d = cid, abs(lat)
         return best
 
+    def _entry_connector(self, node: int, lane, fx: float, fy: float, yaw: float) -> int | None:
+        """The turn path for an entry without a grant (a red light or stop sign run, or no request yet).
+
+        All turn paths of a lane start at its stop line, and 4 m past it they are only a metre or two
+        apart, so the best fit there often is not the turn the car is making: a car on its planned
+        right turn was matched to the left turn, and from then on its route and preview were those of
+        the left turn. The planned turn path is kept unless another fits clearly better (by
+        ENTRY_MARGIN m); a car that really turns elsewhere is re-matched further on (``update``)."""
+        v, net = self.veh, self.net
+        ahead = (fx + math.cos(yaw) * 4.0, fy + math.sin(yaw) * 4.0)
+        best = self._best_connector(node, lane.id, *ahead)
+        plan = v.conn
+        if plan is None and v.next_de is not None and lane.out_conns.get(v.next_de):
+            plan = lane.out_conns[v.next_de][0]
+        if plan is None or best is None or plan == best:
+            return best
+        _, lat_plan = net.connectors[plan].path.project(ahead)
+        _, lat_best = net.connectors[best].path.project(ahead)
+        return plan if abs(lat_plan) < abs(lat_best) + ENTRY_MARGIN else best
+
     def _move_conn(self, v: Vehicle, cid: int) -> None:
         sim = self.sim
         if v in sim.conn_veh[v.elem]:
@@ -223,8 +245,7 @@ class EgoTracker:
         if v.granted and v.conn is not None:
             cid = v.conn
         else:
-            ahead = (fx + math.cos(yaw) * 4.0, fy + math.sin(yaw) * 4.0)
-            cid = self._best_connector(node, lane.id, *ahead)
+            cid = self._entry_connector(node, lane, fx, fy, yaw)
             if ctl is not None and ctl.kind == "signal" and not ctl.outage:
                 if ctl.state(lane.dedge, sim.time) == "R":
                     self.inf.add("red_light", sim.time, node=node)
@@ -284,3 +305,37 @@ class EgoTracker:
             pts.append(net.lanes[c.to_lane].path.sub(0, length))
         del sim
         return np.vstack(pts)
+
+    def guided_path(self, length: float = 60.0) -> np.ndarray:
+        """``path_ahead`` with a navigation system's lane guidance: when the planned next street
+        cannot be reached from the current lane, the path moves over one lane toward the nearest
+        lane that reaches it (as the autopilot does, ``ExpertDriver._target_path``) and goes on
+        through the planned turn. Only the route decides; water, closures and gaps in traffic do not
+        (those are for the cameras)."""
+        v, net = self.veh, self.net
+        li = self.guided_lane()
+        if li is not None and li != v.elem:
+            lane, nxt = net.lanes[v.elem], net.lanes[li]
+            s_new = v.s * nxt.length / max(lane.length, 1e-3)
+            pts = [nxt.path.sub(max(s_new - 5.0, 0.0), nxt.length)]
+            cids = nxt.out_conns.get(v.next_de)
+            if cids:
+                c = net.connectors[cids[0]]
+                pts += [c.path.pts, net.lanes[c.to_lane].path.sub(0, length)]
+            return np.vstack(pts)
+        return self.path_ahead(length)
+
+    def guided_lane(self) -> int | None:
+        """The lane ``guided_path`` runs in: the one it drives in, or one lane over toward the nearest
+        lane that reaches the planned next street when it cannot; None off the lanes."""
+        v, net = self.veh, self.net
+        if v.on != LANE:
+            return None
+        lane = net.lanes[v.elem]
+        if v.conn is None and v.next_de is not None and v.next_de not in lane.out_conns:
+            de = net.dedges[lane.dedge]
+            ok = [li for li in de.drive if v.next_de in net.lanes[li].out_conns]
+            if ok:
+                best = net.lanes[min(ok, key=lambda li: abs(net.lanes[li].index - lane.index))]
+                return de.drive[lane.index + (1 if best.index > lane.index else -1)]
+        return v.elem

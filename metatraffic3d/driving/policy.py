@@ -82,6 +82,7 @@ def make_head(n_cams: int, state_dim: int = 12, cmd_dim: int = N_COMMANDS + 1, f
         def forward(self, feats, state, command):
             b = feats.shape[0]
             z = self.proj(feats + self.cam).reshape(b, -1)
+            command = command[:, :cmd_dim]  # the route preview that follows is not used by this baseline
             h = self.trunk(torch.cat([z, state, command], dim=1))
             out = self.branches(h).view(b, N_COMMANDS, 3 + N_GEARS)
             idx = command[:, :N_COMMANDS].argmax(1)
@@ -112,12 +113,22 @@ def keyframe_weights(state, control, gear):
     return w_ctl, w_gear
 
 
-def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_logits=None):
+def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_logits=None, steer_mask=None,
+            w_steer=None):
     """Imitation loss. With ``pedal_logits`` the throttle and brake use binary cross-entropy on
     the logits: an L1 loss on sigmoid outputs drives a mostly-zero target (the brake) deep into
-    the flat end of the sigmoid, where its gradient vanishes and the output can never recover."""
+    the flat end of the sigmoid, where its gradient vanishes and the output can never recover.
+    ``steer_mask`` (0/1 per sample): where the steering counts (the steering metric too).
+    ``w_steer`` (per sample): extra weight of the steering term only (not of its metric)."""
     torch, nn = _torch()
     l_steer = (mean[:, 0] - control[:, 0]).abs()
+    n_steer = l_steer.numel()
+    if steer_mask is not None:
+        l_steer = l_steer * steer_mask
+        n_steer = float(steer_mask.sum().clamp(min=1.0))
+    steer_metric = float(l_steer.sum()) / n_steer
+    if w_steer is not None:
+        l_steer = l_steer * w_steer
     l_pedal = (mean[:, 1:] - control[:, 1:]).abs().sum(1)
     if pedal_logits is not None:
         l_fit = nn.functional.binary_cross_entropy_with_logits(pedal_logits, control[:, 1:], reduction="none").sum(1)
@@ -131,7 +142,7 @@ def bc_loss(mean, gear_logits, control, gear, w_ctl=None, w_gear=None, pedal_log
         l_gear = l_gear * w_gear
     loss = (weight * (2.0 * l_steer + l_fit) + 0.2 * l_gear).mean()
     acc = (gear_logits.argmax(1) == gear).float().mean()
-    return loss, {"steer_l1": float(l_steer.mean()), "pedal_l1": float(l_pedal.mean()), "gear_acc": float(acc)}
+    return loss, {"steer_l1": steer_metric, "pedal_l1": float(l_pedal.mean()), "gear_acc": float(acc)}
 
 
 def pick_one_pedal(control: np.ndarray) -> np.ndarray:
@@ -179,18 +190,52 @@ class PolicyRunner:
         return {"control": pick_one_pedal(m) if self.one_pedal else m, "gear": int(gear_logits[0].argmax().item())}
 
 
-def load_policy(path: str, one_pedal: bool = True):
-    """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``."""
+def load_policy(path: str, one_pedal: bool = True, drive: str = "auto", turn_cap: float = 0.0,
+                hold: float | None = None, stop_sign_wait: float | None = None, road_rules: bool = True,
+                unfreeze_wait: float | None = None, lane_move: float | None = None, lane_map: bool = True,
+                guide_look: bool = False, junction_wait: float = 0.0, creep: bool = False,
+                map_side: float | None = None):
+    """A callable driver from a checkpoint (DriveFormer or the MLP baseline); see ``pick_one_pedal``.
+
+    ``drive``: "speed" sets a speed target and leaves pedals and gear to cruise control
+    (``control.py``), "pedals" uses the pedal and gear outputs, "auto" (default) the first when
+    the checkpoint was trained on speed targets. ``turn_cap`` (m/s, speed mode only): the
+    autopilot's hand-written cap on the target speed near a turn (``transformer.turn_capped``).
+    ``hold`` (m/s, speed mode only): cruise control's hold band (default ``control.HOLD``, the
+    autopilot's). Checkpoints trained with the stop output (``"stop_head"``) decide with it when
+    slow or stopped (``control.STOP_DOMAIN``), and move off after ``stop_sign_wait`` s standing at a
+    stop sign (default ``control.STOP_SIGN_WAIT``, 0 = off; ``control.StopSign``); with ``road_rules``
+    they also stop fully at stop signs and at the destination (``control.FullStop``) and creep on after
+    ``unfreeze_wait`` s standing still mid-block with no light or sign ahead (default
+    ``control.UNFREEZE_WAIT``, 0 = off; ``control.Unfreeze``), and nearer the junction after ``junction_wait`` s
+    with the light reader sure of a green light or none (0 = off, ``control.JUNCTION_WAIT``); with ``creep``
+    inching on mid-block below ``control.CREEP`` counts as standing still; off: none of these rules.
+    ``map_side`` (s, with ``lane_move`` and ``lane_map``): after that long without a move, a wish for a side
+    without a lane counts towards a move to the other side (``transformer.MAP_SIDE_REST``). ``lane_move``
+    (checkpoints with the lane decision): move over a lane when P(left) + P(right) reaches it
+    (``transformer.lane_decision``; default: the likeliest lane at ``transformer.LANE_CONF``), with
+    ``lane_map`` only to a side where the map has a lane (``DrivingEnv.lanes_beside``). ``guide_look``
+    (checkpoints with route steering): steer with the autopilot's lane-change look-ahead where the route
+    preview runs in the next lane over (obs["guided"], ``transformer.guided_look``)."""
     torch, _ = _torch()
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    from .transformer import PCA, SpatialEncoder, TransformerRunner, make_driveformer
+    from .transformer import PCA, SpatialEncoder, TransformerRunner, load_weights, make_driveformer
 
     pca = PCA(ck["pca_mean"], ck["pca_comp"]) if "pca_comp" in ck else None
     feat_dim = ck.get("feat_dim", FEAT)
     if ck.get("arch") == "transformer":
-        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim)
-        model.load_state_dict(ck["model"])
-        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal)
+        model = make_driveformer(ck["n_cams"], feat_dim=feat_dim, detail_dim=ck.get("detail", 0),
+                                 blind_wheel=bool(ck.get("blind_wheel")), route_dim=int(ck.get("route", 0)),
+                                 route_steer=bool(ck.get("route_steer")), lane_shift=bool(ck.get("lane_shift")))
+        load_weights(model, ck["model"])
+        speed = drive == "speed" or (drive == "auto" and bool(ck.get("speed")))
+        assert not speed or ck.get("speed"), f"{path} has no trained speed-target head"
+        target = (ck.get("target") or "speed") if speed else None  # (the first speed-mode checkpoints had no "target")
+        return TransformerRunner(model, SpatialEncoder(), pca, one_pedal=one_pedal, speed=target, turn_cap=turn_cap,
+                                 hold=hold, stop_head=bool(ck.get("stop_head")), stop_sign_wait=stop_sign_wait,
+                                 road_rules=road_rules, unfreeze_wait=unfreeze_wait, lane_move=lane_move,
+                                 lane_map=lane_map, guide_look=guide_look, junction_wait=junction_wait,
+                                 creep=creep, map_side=map_side)
     head = make_head(ck["n_cams"], feat_dim=feat_dim)
     head.load_state_dict(ck.get("model") or ck["head"])
     return PolicyRunner(head, Encoder(pretrained=ck.get("pretrained", True)), pca, one_pedal=one_pedal)

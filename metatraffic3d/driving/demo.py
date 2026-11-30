@@ -1,6 +1,7 @@
 """Record a multi-camera driving video: the eight rig cameras around a chase view, with a HUD.
 
     python -m metatraffic3d drive-demo --seed 4 --seconds 60 --weather clear --out demo.mp4
+    python -m metatraffic3d drive-demo --seed 4 --seconds 60 --flood --out flood.mp4   # rain, flooded street, fountains
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ def _bar(d: ImageDraw.ImageDraw, x: int, y: int, w: int, value: float, color, la
 
 def record(out: str, seed: int = 4, seconds: float = 60.0, weather: str | None = "clear", tile: tuple[int, int] = (480, 270),
            cfg: SimConfig | None = None, episode_seed: int = 1, terrain: str | None = None, fps: int = 10,
-           assets: AssetLibrary | None = None, log=print) -> dict:  # fmt: skip
+           assets: AssetLibrary | None = None, log=print, flood: bool = False) -> dict:  # fmt: skip
     cfg = cfg or SimConfig()
     cfg.map.seed = seed
     if terrain:
@@ -55,7 +56,7 @@ def record(out: str, seed: int = 4, seconds: float = 60.0, weather: str | None =
     chase = ChaseCamera(distance=16.0, elevation=-14.0, smooth=0.2)
     W, H = tw * 3, th * 3
     writer = VideoWriter(out, W, H, fps)
-    obs, info = env.reset(seed=episode_seed)
+    obs, info = env.reset(seed=episode_seed, options={"flood": flood})
     reasons, frames = None, 0
     steps = int(seconds / env.dt)
     every = max(1, round(1.0 / (fps * env.dt)))
@@ -93,6 +94,10 @@ def record(out: str, seed: int = 4, seconds: float = 60.0, weather: str | None =
             _bar(d, x0 + 320, y0 + 36, 60, ctl[2], (240, 80, 70, 255), "brake")
             d.text((x0, y0 + 56), "infractions: " + (", ".join(inf) if inf else "none") +
                    f" | incidents active: {len(env.incidents.active) if env.incidents else 0}", fill=(255, 220, 160, 255))  # fmt: skip
+            if env.sim.flood:
+                g_d, _ = env.sim.flood.nearest_geyser(st.x, st.y)
+                d.text((x0, y0 + 72), f"water {env.depth * 100:3.0f} cm | nearest fountain {g_d:4.0f} m"
+                       f" | blocking {env.blocking_s:3.0f} s", fill=(150, 210, 255, 255))  # fmt: skip
             writer.add(np.asarray(canvas))
             frames += 1
         if term or trunc:
@@ -108,7 +113,7 @@ def record(out: str, seed: int = 4, seconds: float = 60.0, weather: str | None =
 
 def record_policy(out: str, policy: str, seed: int = 6, episode: int = 0, seconds: float = 150.0,
                   route: tuple[float, float] = (300.0, 800.0), tile: tuple[int, int] = (400, 240), fps: int = 10,
-                  assets: AssetLibrary | None = None, log=print) -> dict:  # fmt: skip
+                  assets: AssetLibrary | None = None, log=print, flood: bool = False) -> dict:  # fmt: skip
     """Record a learned driver on an evaluation route: the same city, route and weather as
     ``evaluate`` episode ``episode`` on city ``seed``. The video shows the four cameras the policy
     sees (rendered sharper than its 160x96 input), a chase view, and the controls it chose."""
@@ -124,7 +129,8 @@ def record_policy(out: str, policy: str, seed: int = 6, episode: int = 0, second
     world = build_world(cfg, assets=assets)
     env = DrivingEnv(cfg, world, assets=assets, seed=seed, route_m=tuple(route), max_seconds=seconds)
     driver = load_policy(policy)
-    obs, info = env.reset(seed=900_000 + seed * 100 + episode)  # the evaluation's route seed
+    options = {"flood": True} if flood else None  # evaluate --scenario flood
+    obs, info = env.reset(seed=900_000 + seed * 100 + episode, options=options)  # the evaluation's route seed
     if hasattr(driver, "reset"):
         driver.reset()
     log(f"world + env + policy {time.time() - t0:.0f} s; weather {env.weather}")

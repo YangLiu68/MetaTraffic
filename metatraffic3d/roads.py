@@ -677,7 +677,7 @@ def _build_connectors(net: RoadNetwork, tcfg: TrafficConfig) -> None:
                     lout = net.lanes[dout.drive[j]]
                     p0, p1 = lin.path.pts[-1], lout.path.pts[0]
                     if uturn:
-                        pts = _uturn_path(p0, lin.path.end_heading, p1)
+                        pts = _uturn_path(p0, lin.path.end_heading, p1, end=node.pos)
                     else:
                         pts = hermite(p0, lin.path.end_heading, p1, lout.path.start_heading, n=12)
                     r = min_turn_radius(pts)
@@ -715,16 +715,25 @@ def _lane_pairs(mv: str, n_in: int, n_out: int) -> list[tuple[int, int]]:
     return pairs
 
 
-def _uturn_path(p0, h0: float, p1) -> np.ndarray:
-    """Half-loop from the end of one lane round to the start of the opposite lane."""
+def _uturn_path(p0, h0: float, p1, end=None, margin: float = 2.0) -> np.ndarray:
+    """Half-loop from the end of one lane round to the start of the opposite lane.
+
+    ``end`` is the dead end's node, where the paving stops: the loop reaches no closer than
+    ``margin`` to it. Without that cap a U-turn from the kerb lane of a wide road (15 m across)
+    would bulge 10 m past the lane end, beyond the 9 m of paving there, and a car following it
+    would leave the road.
+    """
     p0 = np.asarray(p0, float)
     p1 = np.asarray(p1, float)
     fwd = np.array([math.cos(h0), math.sin(h0)])
     mid = (p0 + p1) / 2
     r = max(np.hypot(*(p1 - p0)) / 2, 1.0)
+    reach = r * 1.4
+    if end is not None:
+        reach = min(reach, max(float(np.dot(np.asarray(end, float) - mid, fwd)) - margin, r * 0.5))
     side = p0 - mid
     t = np.linspace(0, math.pi, 14)[:, None]
-    return mid + side * np.cos(t) + fwd * r * np.sin(t) * 1.4
+    return mid + side * np.cos(t) + fwd * reach * np.sin(t)
 
 
 def _set_conflicts(net: RoadNetwork, conns: list[Connector]) -> None:

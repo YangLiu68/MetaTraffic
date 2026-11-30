@@ -276,7 +276,7 @@ def build_world(cfg: SimConfig | None = None, city: CityMap | None = None, with_
         props += _street_props(net, cfg, water)
         for name, vf, color in _highway_meshes(net, terrain):
             add(name, vf, color, "bridge" if "deck" in name or "pier" in name else "road", lift=False)
-        sig_meshes, signals, stop_props = _junction_furniture(net, terrain)
+        sig_meshes, signals, stop_props = _junction_furniture(net, terrain, roads, sidewalks)
         props += stop_props
         for name, vf, color in sig_meshes:
             add(name, vf, color, "prop", lift=False)
@@ -476,11 +476,46 @@ def _highway_meshes(net: RoadNetwork, terrain: Terrain):
 
 
 # ---------------------------------------------------------------------- junction furniture
-def _junction_furniture(net: RoadNetwork, terrain: Terrain):
-    """Signal poles with heads (lamps lit by the backend) and stop signs, at the kerb by each stop line."""
+LENS_OFFSET = 0.175  # m from the housing centre to the lens discs (the housing is 0.32 m deep)
+
+
+def _junction_furniture(net: RoadNetwork, terrain: Terrain, roads=None, sidewalks=None):
+    """Signal poles with heads (lamps lit by the backend) and stop signs, at the kerb by each stop line.
+
+    Every signalled approach gets two heads, as the US MUTCD asks for: one at the near-side kerb by
+    the stop line and one on the far side of the junction, facing the approach, so a driver waiting
+    at the stop line still sees its own light ahead. The lenses are flat discs facing the approach
+    under visors: from the side or from behind the colour cannot be seen (the cross street's green
+    must not look like a green for you)."""
     poles, housings = [], []
     signals: list[SignalHead] = []
     stop_props: list[Prop] = []
+    paved = prep(roads) if roads is not None else None
+    kerb = prep(sidewalks.buffer(1.5)) if sidewalks is not None else None
+
+    def head(node_id: int, de_id: int, px: float, py: float, h: float, c) -> None:
+        nx, ny = math.sin(h), -math.cos(h)  # right normal
+        z0 = float(terrain.height(px, py)) + KERB
+        arm = min(c.half_width * 0.7, 9.0) if c.drive_lanes > 1 else 0.0
+        pole_h = 6.2 if arm else 3.6
+        poles.append(cylinder(0.13, pole_h, n=8, center=(px, py, z0 + pole_h / 2)))
+        hx, hy = px - nx * arm, py - ny * arm  # head hangs over the lanes on a mast arm
+        if arm:
+            length = math.hypot(hx - px, hy - py)
+            v, f = box(length, 0.16, 0.16)
+            poles.append((transform(v, (px + hx) / 2, (py + hy) / 2, z0 + pole_h - 0.3, math.atan2(hy - py, hx - px)), f))
+        hz = z0 + (pole_h - 1.1 if arm else pole_h - 0.2)
+        v, f = box(0.32, 0.42, 1.15)
+        housings.append((transform(v, hx, hy, hz, h), f))
+        fx, fy = -math.cos(h), -math.sin(h)  # the side facing traffic
+        lamps = [(hx + fx * LENS_OFFSET, hy + fy * LENS_OFFSET, hz + dz) for dz in (0.35, 0.0, -0.35)]
+        for *_, lz in lamps:  # a tunnel visor (top and sides) round every lens: hidden beyond ~45 degrees
+            for size, centre in (((0.25, 0.34, 0.02), (-0.285, 0.0, 0.15)), ((0.25, 0.02, 0.3), (-0.285, 0.16, 0.0)),
+                                 ((0.25, 0.02, 0.3), (-0.285, -0.16, 0.0))):  # fmt: skip
+                v, f = box(*size, center=centre)
+                housings.append((transform(v, hx, hy, lz, h), f))
+        signals.append(SignalHead(node_id, de_id, lamps, h + math.pi))
+
     for node in net.nodes:
         ctl = node.control
         if ctl is None or ctl.kind == "none":
@@ -491,22 +526,14 @@ def _junction_furniture(net: RoadNetwork, terrain: Terrain):
             x, y, h = de.center.pose_at(max(de.s1 - 1.0, 0.0))
             nx, ny = math.sin(h), -math.cos(h)  # right normal
             px, py = x + nx * (c.half_width + 0.9), y + ny * (c.half_width + 0.9)
-            z0 = float(terrain.height(px, py)) + KERB
             if ctl.kind == "signal":
-                arm = min(c.half_width * 0.7, 9.0) if c.drive_lanes > 1 else 0.0
-                pole_h = 6.2 if arm else 3.6
-                poles.append(cylinder(0.13, pole_h, n=8, center=(px, py, z0 + pole_h / 2)))
-                hx, hy = px - nx * arm, py - ny * arm  # head hangs over the lanes on a mast arm
-                if arm:
-                    length = math.hypot(hx - px, hy - py)
-                    v, f = box(length, 0.16, 0.16)
-                    poles.append((transform(v, (px + hx) / 2, (py + hy) / 2, z0 + pole_h - 0.3, math.atan2(hy - py, hx - px)), f))
-                hz = z0 + (pole_h - 1.1 if arm else pole_h - 0.2)
-                v, f = box(0.32, 0.42, 1.15)
-                housings.append((transform(v, hx, hy, hz, h), f))
-                face = (-math.cos(h) * 0.2, -math.sin(h) * 0.2)  # lamps on the side facing traffic
-                lamps = [(hx + face[0], hy + face[1], hz + dz) for dz in (0.35, 0.0, -0.35)]
-                signals.append(SignalHead(node.id, de_id, lamps, h + math.pi))
+                head(node.id, de_id, px, py, h, c)
+                # far side: the near pole mirrored across the junction centre along the approach
+                ahead = 2.0 * ((node.pos[0] - x) * math.cos(h) + (node.pos[1] - y) * math.sin(h))
+                fx, fy = px + math.cos(h) * ahead, py + math.sin(h) * ahead
+                ok = ahead > 4.0 and (paved is None or not paved.contains(Point(fx, fy)))
+                if ok and (kerb is None or kerb.contains(Point(fx, fy))):
+                    head(node.id, de_id, fx, fy, h, c)
             elif ctl.must_stop(de_id):
                 stop_props.append(Prop("stop_sign", px, py, h + math.pi, 1.0, KERB))
     meshes = []

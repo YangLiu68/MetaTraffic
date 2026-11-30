@@ -46,3 +46,49 @@ def test_districts_buildings_and_junction_control(small_world):
     assert sum(v for k, v in w.controls.items() if k != "none") > 0
     groups = {m.group for m in w.scene.meshes}
     assert {"road", "sidewalk", "marking", "building", "ground"} <= groups
+
+
+def test_every_signalled_approach_sees_its_own_light_ahead(small_world):
+    """Near-side head by the stop line plus a far-side head across the junction (US MUTCD), both
+    facing the approach; the lenses face it too, so no colour shows to the side."""
+    import math
+
+    w, net = small_world, small_world.net
+    heads: dict[int, list] = {}
+    for sh in w.signals:
+        heads.setdefault(sh.de_in, []).append(sh)
+    assert heads
+    two = 0
+    for de_id, hs in heads.items():
+        de = net.dedges[de_id]
+        x, y, h = de.center.pose_at(max(de.s1 - 1.0, 0.0))
+        assert 1 <= len(hs) <= 2
+        ahead = []
+        for sh in hs:
+            assert abs((sh.yaw - (h + math.pi) + math.pi) % (2 * math.pi) - math.pi) < 1e-6  # faces the traffic
+            lx, ly, _ = sh.lamps[0]
+            ahead.append((lx - x) * math.cos(h) + (ly - y) * math.sin(h))
+        assert min(ahead) < 2.0  # the near-side head stands by the stop line
+        if len(hs) == 2:
+            two += 1
+            assert max(ahead) > 6.0  # the far-side one across the junction
+    assert two >= 0.6 * len(heads)
+
+
+def test_physics_ground_reaches_past_the_map_edge(tmp_path):
+    # roads run along the map edge; a car that strays a few metres past it must not fall through
+    import pytest
+
+    mujoco = pytest.importorskip("mujoco")
+    from metatraffic3d.backends.mujoco.scene import HFIELD_PAD, VehicleSlots, build_mjcf
+
+    lib = AssetLibrary("procedural")
+    w = build_world(small_cfg(3, terrain="steep"), with_meshes=False, assets=lib)
+    xs, ys, h = w.terrain.grid(8.0, HFIELD_PAD)
+    xmin, ymin, xmax, ymax = w.bounds
+    assert xs[0] <= xmin - HFIELD_PAD and xs[-1] >= xmax + HFIELD_PAD and ys[0] <= ymin - HFIELD_PAD
+    m = mujoco.MjModel.from_xml_path(build_mjcf(w, str(tmp_path), lib, VehicleSlots(npc=0, parked=False, props=False)))
+    hf = m.geom("ground_collision")
+    lo_x = m.geom_pos[hf.id][0] - m.hfield_size[0][0]
+    hi_y = m.geom_pos[hf.id][1] + m.hfield_size[0][1]
+    assert lo_x <= xmin - HFIELD_PAD + 0.01 and hi_y >= ymax + HFIELD_PAD - 0.01  # the MJCF keeps 2 decimals

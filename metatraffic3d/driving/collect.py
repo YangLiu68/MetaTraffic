@@ -10,7 +10,10 @@
   time, so episodes do not all end in the policy's first mistake.
 
 Each episode is one ``.npz``: JPEG bytes of every camera frame (flattened + offsets), state,
-command, expert controls and gear, and per-step metadata.
+command, expert controls, gear and target speed (m/s, see ``control.py``), what the next junction
+asks for (``ctl``: ``env.CONTROL_AHEAD`` index, ``ctl_dist``: metres to its stop line; privileged
+labels for an auxiliary perception loss), lamp-colour detail of every camera from the raw frames
+(``colour``: ``transformer.colour_tokens``) and per-step metadata.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from ..config import SimConfig
 from ..world import build_world
 from .env import DrivingEnv
 from .jpeg import decode, encode  # noqa: F401  (re-exported)
+from .transformer import colour_tokens
 
 
 def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_steps: int = 2400,
@@ -37,7 +41,8 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
     obs, info = env.reset(seed=seed)
     if policy is not None and hasattr(policy, "reset"):
         policy.reset()
-    frames, states, commands, controls, gears, meta, by_policy = [], [], [], [], [], [], []
+    frames, states, commands, controls, gears, speeds, meta, by_policy = [], [], [], [], [], [], [], []
+    ctl_ahead, colours, routes = [], [], []
     reason = None
     expert_turn = policy is None or rng.random() < beta
     for _ in range(max_steps):
@@ -52,10 +57,14 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
             act = pol
         by_policy.append(not expert_turn)
         frames.append([encode(im) for im in obs["images"]])
+        colours.append(colour_tokens(obs["images"]))  # from the raw frames: JPEG would blur the lamps
         states.append(obs["state"])
         commands.append(obs["command"])
         controls.append(label["control"])
         gears.append(label["gear"])
+        speeds.append(label["speed"])
+        routes.append(label["route"])
+        ctl_ahead.append(env.control_ahead())
         obs, r, term, trunc, info = env.step(act)
         meta.append((r, env.car.state().speed))
         if term or trunc:
@@ -67,9 +76,14 @@ def record_episode(env: DrivingEnv, seed: int, noise: float, policy=None, max_st
         "jpeg": np.frombuffer(b"".join(flat), np.uint8), "offsets": offsets, "n_cams": len(env.cameras),
         "state": np.array(states, np.float32), "command": np.array(commands, np.float32),
         "control": np.array(controls, np.float32), "gear": np.array(gears, np.int64),
+        "speed": np.array(speeds, np.float32),
+        "exp_route": np.array(routes, np.float32),  # the path the autopilot steers by (env.expert_action)
+        "colour": np.array(colours, np.uint8),
+        "ctl": np.array([c[0] for c in ctl_ahead], np.int8), "ctl_dist": np.array([c[1] for c in ctl_ahead], np.float32),
         "reward": np.array([m[0] for m in meta], np.float32), "reason": str(reason),
         "by_policy": np.array(by_policy, bool),
         "weather": env.weather, "infractions": json.dumps(info["privileged"]["infractions"]),
+        "scenario": env.scenario,
     }  # fmt: skip
 
 
@@ -87,19 +101,28 @@ def main(argv=None) -> None:
     ap.add_argument("--segment", type=float, default=3.0, help="DAgger: mean seconds between hand-overs")
     ap.add_argument("--noise-policy", type=float, default=0.15, help="DART noise on expert stretches in DAgger")
     ap.add_argument("--tag", default=None, help="file name tag (default: the driver)")
+    ap.add_argument("--flood-share", type=float, default=0.0,
+                    help="share of episodes that are rainy with a flooded street (fountains, deep lanes) on the route")  # fmt: skip
+    ap.add_argument("--lane-move", type=float, default=None,
+                    help="DAgger with a lane-decision policy: evaluate --lane-move (move over when P(left) + P(right) "
+                         "reaches this)")  # fmt: skip
+    ap.add_argument("--guide-look", action="store_true", help="DAgger: the policy drives with evaluate --guide-look")
+    ap.add_argument("--junction-wait", type=float, default=0.0, help="DAgger: evaluate --junction-wait")
+    ap.add_argument("--map-side", type=float, default=None, help="DAgger: evaluate --map-side")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     policy = None
     if a.driver == "policy":
         from .policy import load_policy
 
-        policy = load_policy(a.checkpoint)
+        policy = load_policy(a.checkpoint, lane_move=a.lane_move, guide_look=a.guide_look,
+                             junction_wait=a.junction_wait, map_side=a.map_side)
     for map_seed in a.seeds:
         cfg = SimConfig()
         cfg.map.seed = map_seed
         assets = AssetLibrary("auto")
         world = build_world(cfg, assets=assets)
-        env = DrivingEnv(cfg, world, assets=assets, seed=map_seed)
+        env = DrivingEnv(cfg, world, assets=assets, seed=map_seed, flood_share=a.flood_share)
         for ep in range(a.start, a.start + a.episodes):
             path = os.path.join(a.out, f"map{map_seed}_{a.tag or a.driver}_ep{ep:04d}.npz")
             if os.path.exists(path):
@@ -111,6 +134,7 @@ def main(argv=None) -> None:
             np.savez(path, **rec)
             n = len(rec["state"])
             print(f"map {map_seed} ep {ep}: {n} steps ({rec['by_policy'].mean():.0%} policy), {rec['reason']}, {rec['weather']}, "
+                  f"{rec['scenario']}, "
                   f"{n / (time.time() - t0):.1f} steps/s, {os.path.getsize(path) / 1e6:.1f} MB", flush=True)  # fmt: skip
 
 

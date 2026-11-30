@@ -25,6 +25,7 @@ import numpy as np
 
 from ..config import SimConfig
 from ..roads import RoadNetwork
+from .flood import FloodMap
 from .pedestrians import PedestrianSim
 from .router import Router
 from .vehicles import TYPES, sample_parked_type, sample_type
@@ -137,6 +138,7 @@ class TrafficSim:
                            net.dedges[net.lanes[c.to_lane].dedge].edge) for c in net.connectors]  # fmt: skip
         self.height = None  # optional terrain height function h(x, y) for slopes
         self.incidents = None  # optional events.IncidentManager
+        self.flood = FloodMap()  # standing water and manhole geysers (filled by the incident manager)
         # kerb (parking lane) bookkeeping
         self.kerb_spots = {lane.id: lane.spots for lane in net.lanes if lane.kind == "park" and lane.spots}
         trng = np.random.default_rng(cfg.map.seed + 55)  # parked-car models are part of the city
@@ -167,6 +169,7 @@ class TrafficSim:
         self.static_blocks: dict[int, list[tuple[float, float]]] = {
             k: list(v) for k, v in net.fixed_blocks.items()}  # lane -> closed spans (works, ramps)  # fmt: skip
         self.closed_dedges: set[int] = set()
+        self.flood.clear()
         self.router.set_costs(self.router.free_time.copy())
         self.speed_ema = self.router.speed_limit.copy()
         self.count_on = np.zeros(len(self.router.ids))
@@ -583,6 +586,35 @@ class TrafficSim:
                 best = lo - s
         return best
 
+    def static_block_ahead(self, lane_id: int, s: float) -> float:
+        """Distance to the nearest closed span ahead on a lane (works, fountains, deep water); 0 inside one."""
+        best = math.inf
+        for lo, hi in self.static_blocks.get(lane_id, ()):
+            if hi > s:
+                best = min(best, max(lo - s, 0.0))
+        return best
+
+    def lane_advice(self, v: Vehicle, lane_id: int, s: float, blocks: bool = True) -> float:
+        """IDM acceleration ``v`` would get at ``s`` on ``lane_id`` (no state is changed).
+
+        Used by the ego's autopilot while it changes lanes: the advice for the lane it is moving
+        into (the car ahead there, closures, water), not for the closed lane it is leaving.
+        """
+        lane = self.net.lanes[lane_id]
+        gap, dv = math.inf, 0.0
+        for o in self.lane_veh[lane_id]:
+            if o is not v and o.s > s - 0.5 and o.s - o.length - s < gap:
+                gap, dv = o.s - o.length - s, v.v - o.v
+        if blocks:
+            g = self._blocks_ahead(lane_id, s)
+            if g < gap:
+                gap, dv = g, v.v
+        rem = lane.length - s - 0.5
+        if rem < gap and not v.granted:
+            gap, dv = rem, v.v  # the stop line, unless the junction already let us through
+        cap = self.flood.limit(lane_id, s, length=v.length) if lane_id in self.flood.puddles else math.inf
+        return self._idm(v, lane.speed_limit, gap, dv, cap)
+
     def _exit_room(self, lane_id: int) -> float:
         lst = self.lane_veh[lane_id]
         room = self.net.lanes[lane_id].length if not lst else lst[-1].s - lst[-1].length
@@ -635,21 +667,23 @@ class TrafficSim:
                 self.requests[node] = [v for v in reqs if not v.granted and v not in dropped]
 
     # ---------------------------------------------------------------- motion
-    def _idm(self, v: Vehicle, v0: float, gap: float, dv: float) -> float:
+    def _idm(self, v: Vehicle, v0: float, gap: float, dv: float, cap: float = math.inf) -> float:
+        """IDM acceleration toward ``v0`` (the posted limit, scaled for weather and vehicle type)
+        and at most ``cap`` (an absolute limit: wading speed in water, whatever the vehicle)."""
         tc = self.tc
         t = TYPES.get(v.vtype)
         hw, ax, sx = self._wx
         a_max = tc.max_accel * ax * (t.accel if t else 1.0)
-        v0 = v0 * sx * (t.speed if t else 1.0)
+        v0 = min(v0 * sx * (t.speed if t else 1.0), cap)
         s_star = tc.min_gap + max(0.0, v.v * tc.time_headway * hw + v.v * dv / (2 * math.sqrt(a_max * tc.comfort_decel)))
         free = 1.0 - (v.v / max(v0, 0.1)) ** tc.accel_exponent
         inter = (s_star / max(gap, 0.1)) ** 2 if gap < 1e5 else 0.0
         return max(a_max * (free - inter), -9.0)
 
-    def _gap_ahead(self, v: Vehicle, idx: int) -> tuple[float, float, float]:
-        """(gap, speed difference, speed limit) for vehicle ``v`` at position ``idx`` of its list."""
+    def _gap_ahead(self, v: Vehicle, idx: int) -> tuple[float, float, float, float]:
+        """(gap, speed difference, speed limit, absolute cap) for vehicle ``v`` at position ``idx`` of its list."""
         net = self.net
-        gap, dv = math.inf, 0.0
+        gap, dv, cap = math.inf, 0.0, math.inf
         if v.on == LANE:
             lane = net.lanes[v.elem]
             limit = lane.speed_limit
@@ -686,6 +720,8 @@ class TrafficSim:
                 g = self._blocks_ahead(lane.id, v.s)
                 if g < gap:
                     gap, dv = g, v.v
+            if lane.id in self.flood.puddles:
+                cap = self.flood.limit(lane.id, v.s, length=v.length)
         else:
             c = net.connectors[v.elem]
             limit = c.speed_limit
@@ -698,7 +734,7 @@ class TrafficSim:
                 if ol:
                     ld = ol[-1]
                     gap, dv = c.length - v.s + ld.s - ld.length, v.v - ld.v
-        return gap, dv, limit
+        return gap, dv, limit, cap
 
     def _move(self, dt: float) -> None:
         net = self.net
@@ -715,8 +751,8 @@ class TrafficSim:
                 if i == 0 and not v.at_line and v.v < 0.3 and lane_len - v.s < 4.0:
                     v.at_line = True
                     v.req_time = self.time if v.requested else v.req_time
-                gap, dv, limit = self._gap_ahead(v, i)
-                a = self._idm(v, limit, gap, dv)
+                gap, dv, limit, cap = self._gap_ahead(v, i)
+                a = self._idm(v, limit, gap, dv, cap)
                 if v.stalled:
                     a = -6.0
                 elif v.hard_brake > 0:
@@ -730,11 +766,11 @@ class TrafficSim:
                 moves.append((v, a))
         for lst in self.conn_veh:
             for i, v in enumerate(lst):
-                gap, dv, limit = self._gap_ahead(v, i)
+                gap, dv, limit, cap = self._gap_ahead(v, i)
                 if v.external:
-                    v.a = self._idm(v, limit, gap, dv)
+                    v.a = self._idm(v, limit, gap, dv, cap)
                     continue
-                moves.append((v, self._idm(v, limit, gap, dv)))
+                moves.append((v, self._idm(v, limit, gap, dv, cap)))
         # 2) integrate and hand over between lanes and connectors
         for v, a in moves:
             v.a = a

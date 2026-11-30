@@ -200,7 +200,8 @@ def run(app, args, size) -> int:
     world = build_world(cfg, with_meshes=False)  # same road network as the exported meshes
     sim = TrafficSim(world.net, cfg, demand_weights(world), seed=args.seed)
     sim.height = world.terrain.height
-    incidents = None if args.no_incidents else IncidentManager(sim, args.seed)
+    # floods are not mirrored into the USD stage yet: keep them off so no invisible lanes close
+    incidents = None if args.no_incidents else IncidentManager(sim, args.seed, floods=False)
     sim.incidents = incidents
     sim.set_weather(args.weather)
     layer = stage.GetSessionLayer()  # runtime edits never touch the city file
